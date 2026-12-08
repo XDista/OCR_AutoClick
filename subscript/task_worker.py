@@ -12,27 +12,278 @@ from screenshot_capture import capture_window
 from image_matcher import template_match
 from action_executor import execute_action, send_windows_notification
 from config_manager import init_task_config, init_ocr_task_config
-from ocr_engine import OCREngine, cleanup_ocr_reader
+from ocr_engine import OCREngine
 
 # 工作线程使用的全局任务索引
 current_task_index = 0
 
+# 主配置缓存有效期（秒）
+_CONFIG_CACHE_TTL = 2.0
+
+
+class _WorkerState:
+    """工作线程的循环状态（模板匹配 / OCR 两个 worker 共用）。"""
+
+    def __init__(self):
+        global current_task_index
+        current_task_index = 0
+        self.stop_execution = False
+        self.consecutive_error_count = 0
+        self.scheduled_once_triggered = False
+        self.stop_source = ""
+        self.task_continuous_match = {}
+        self.cached_target_window = None
+        self.config_cache = None
+        self.config_cache_time = 0.0
+        # 已应用的任务级 OCR 设置快照（避免每轮重复 apply 导致模型重载）
+        self.ocr_settings_key = None
+
+
+def _get_main_config(state):
+    """读取主配置，带 2 秒缓存。"""
+    now_ts = time.time()
+    if state.config_cache is None or now_ts - state.config_cache_time > _CONFIG_CACHE_TTL:
+        main_config = configparser.ConfigParser()
+        main_config.read(MAIN_CONFIG_PATH, encoding="utf-8")
+        state.config_cache = main_config
+        state.config_cache_time = now_ts
+        return main_config
+    return state.config_cache
+
+
+def _read_common_config(main_config, task_section, task_group_key):
+    """读取两个 worker 共同需要的配置项。"""
+    freq = float(main_config["GENERAL"]["recognition_frequency"])
+    start_time_str = main_config["GENERAL"]["next_start_time"]
+    task_group = main_config[task_section][task_group_key]
+    max_consecutive_errors = int(main_config["GENERAL"]["max_execution_errors"])
+    enable_schedule = main_config["GENERAL"].getboolean("enable_schedule")
+    schedule_mode = main_config["GENERAL"]["schedule_mode"]
+
+    target_window_title = main_config["GENERAL"].get("target_window_title", "").strip()
+    target_program_name = main_config["GENERAL"].get("target_program_name", "").strip()
+
+    screenshot_mode = main_config["GENERAL"]["screenshot_mode"]
+    adb_device_serial = main_config["ADBConfig"]["adb_device_serial"]
+
+    click_mode = main_config["GENERAL"]["click_mode"]
+
+    adb_usage_mode = main_config["ADBConfig"].get("adb_usage_mode", "1")
+    action_config = {
+        "adb_device_serial": adb_device_serial,
+        "adb_usage_mode": adb_usage_mode,
+    }
+
+    return {
+        "freq": freq,
+        "start_time_str": start_time_str,
+        "task_group": task_group,
+        "max_consecutive_errors": max_consecutive_errors,
+        "enable_schedule": enable_schedule,
+        "schedule_mode": schedule_mode,
+        "target_window_title": target_window_title,
+        "target_program_name": target_program_name,
+        "screenshot_mode": screenshot_mode,
+        "adb_device_serial": adb_device_serial,
+        "click_mode": click_mode,
+        "action_config": action_config,
+    }
+
+
+def _wait_for_schedule(app, state, freq, start_time_str, enable_schedule, schedule_mode):
+    """定时等待 / 触发。返回 (need_wait, is_normal_execution, error_msg)。"""
+    now = datetime.datetime.now()
+    need_wait = False
+
+    if enable_schedule and not (schedule_mode == "once" and state.scheduled_once_triggered):
+        try:
+            target_time = datetime.datetime.strptime(start_time_str, "%H:%M:%S").replace(
+                year=now.year, month=now.month, day=now.day,
+            )
+
+            if now < target_time:
+                wait_sec = (target_time - now).total_seconds()
+                app.log(f"【定时等待】{schedule_mode}模式，距离{start_time_str}还有 {wait_sec:.1f} 秒")
+                time.sleep(min(wait_sec, freq))
+                need_wait = True
+            else:
+                need_wait = False
+                if schedule_mode == "once":
+                    app.log(f"【定时触发】仅一次模式已触发（{start_time_str}）")
+                    state.scheduled_once_triggered = True
+                else:
+                    target_time += datetime.timedelta(days=1)
+                    app.log(f"【定时触发】始终模式已触发，下次：{target_time.strftime('%H:%M:%S')}")
+        except ValueError:
+            error_msg = f"定时时间格式错误（{start_time_str}）"
+            app.log(f"⚠️ {error_msg}")
+            return need_wait, False, error_msg
+
+    return need_wait, True, ""
+
+
+def _resolve_target_window(app, state, target_window_title):
+    """复用缓存的窗口对象，失效则重新枚举。"""
+    target_window = None
+
+    if state.cached_target_window is not None:
+        try:
+            hwnd = state.cached_target_window._hWnd
+            if is_window_visible(hwnd):
+                title_valid = True
+                if target_window_title:
+                    current_title = win32gui.GetWindowText(hwnd)
+                    if target_window_title not in current_title:
+                        app.log(f"缓存窗口标题已变更（预期包含'{target_window_title}'，当前：'{current_title}'），重新枚举...")
+                        title_valid = False
+
+                if title_valid:
+                    target_window = state.cached_target_window
+                else:
+                    state.cached_target_window = None
+            else:
+                app.log(f"缓存窗口失效（句柄：{hwnd}），重新枚举目标窗口...")
+                state.cached_target_window = None
+        except Exception as e:
+            app.log(f"缓存窗口访问异常：{e}，重新枚举...")
+            state.cached_target_window = None
+
+    if target_window is None:
+        target_window = get_target_window_from_config()
+        state.cached_target_window = target_window
+
+    return target_window
+
+
+def _log_target_window(app, target_window):
+    """打印目标窗口信息。"""
+    window_text = win32gui.GetWindowText(target_window._hWnd)
+    window_handle = target_window._hWnd
+    client_left, client_top, client_width, client_height = get_window_client_rect(target_window._hWnd)
+    app.log(f"✅ 找到目标窗口 - 标题：{window_text} | 句柄：{window_handle} | 客户区位置/尺寸：({client_left},{client_top}) {client_width}x{client_height}")
+
+
+def _load_task_config(task_group, tasks_dir, init_config_func, task_filter_key):
+    """加载任务组配置，返回 (task_config, task_list)。"""
+    task_path = os.path.join(tasks_dir, f"{task_group}.json")
+    if not os.path.exists(task_path):
+        init_config_func(task_group)
+    with open(task_path, "r", encoding="utf-8") as f:
+        task_config = json.load(f)
+
+    task_list = [k for k, v in task_config.items() if not k.startswith("_") and isinstance(v, dict) and task_filter_key in v]
+    return task_config, task_list
+
+
+def _log_execution_error(app, state, error_msg, max_consecutive_errors):
+    """打印一条执行错误（附带连续错误计数）。"""
+    app.log(f"执行错误：{error_msg}（连续错误：{state.consecutive_error_count + 1}/{max_consecutive_errors}）")
+
+
+def _capture_task_screenshot(app, state, target_window, screenshot_mode, adb_device_serial,
+                             task_name, max_consecutive_errors, to_gray=False):
+    """截图并打印结果。返回 (screenshot, screenshot_gray, captured)。"""
+    screenshot = capture_window(target_window, screenshot_mode=screenshot_mode, adb_device_serial=adb_device_serial)
+    if screenshot is None:
+        _log_execution_error(app, state, "窗口截图失败", max_consecutive_errors)
+        return None, None, False
+
+    app.log(f"✅ 任务[{task_name}]截图成功 - 尺寸：{screenshot.shape[1]}x{screenshot.shape[0]}")
+
+    screenshot_gray = cv2.cvtColor(screenshot, cv2.COLOR_BGR2GRAY) if to_gray else None
+    return screenshot, screenshot_gray, True
+
+
+def _run_actions(app, target_window, task_name, actions, task_list, click_mode, action_config, stop_source):
+    """执行一个分支的动作列表。返回 (stop_execution, jump_triggered, stop_source)。"""
+    global current_task_index
+
+    stop_execution = False
+    jump_triggered = False
+
+    for action in actions:
+        if not isinstance(action, dict) or "type" not in action or "params" not in action:
+            app.log(f"⚠️ 任务[{task_name}]动作格式错误，跳过：{action}")
+            continue
+        action_type = action["type"]
+        params = action["params"]
+
+        if app.stop_flag:
+            stop_execution = True
+            app.log("  - 检测到停止指令，终止当前动作执行")
+            break
+
+        result = execute_action(target_window, action_type, params, stop_flag=app.stop_flag, click_mode=click_mode, action_config=action_config)
+
+        if isinstance(result, tuple):
+            log_msg = result[0]
+        else:
+            log_msg = result
+        app.log(f"  - {log_msg}")
+
+        if isinstance(result, tuple):
+            if len(result) >= 2 and result[1]:
+                stop_execution = True
+                if len(result) >= 3 and result[2] == "stop_action":
+                    stop_source = "stop_action"
+                app.root.after(0, lambda: app._stop(is_manual=False))
+                app.stop_flag = True
+                break
+
+            if len(result) == 3 and not result[1]:
+                current_task_index = result[2]
+                current_task_index = max(0, min(current_task_index, len(task_list) - 1))
+                jump_triggered = True
+                break
+
+    return stop_execution, jump_triggered, stop_source
+
+
+def _record_loop_result(app, state, is_normal_execution):
+    """本轮正常则清零连续错误计数，否则累加。"""
+    if is_normal_execution:
+        if state.consecutive_error_count > 0:
+            app.log(f"✅ 执行正常，连续错误计数器已重置为0（之前：{state.consecutive_error_count}）")
+        state.consecutive_error_count = 0
+    else:
+        state.consecutive_error_count += 1
+
+
+def _stop_after_consecutive_errors(app, state, max_consecutive_errors, stopped_text):
+    """连续错误达到上限则停止程序。返回是否已停止（应跳出主循环）。"""
+    if state.consecutive_error_count < max_consecutive_errors:
+        return False
+
+    final_msg = f"连续执行错误达到{max_consecutive_errors}次，{stopped_text}"
+    app.log(final_msg)
+    send_windows_notification("自动点击工具 - 任务停止", final_msg)
+    app.stop_flag = True
+    app.root.after(0, lambda: app._stop(is_manual=False))
+    return True
+
+
+def _handle_unexpected_error(app, state, error_msg, max_consecutive_errors):
+    """未预期异常的统一处理。返回是否已停止（应跳出主循环）。"""
+    state.consecutive_error_count += 1
+    app.log(f"❌ 未预期的执行错误：{error_msg}（连续错误：{state.consecutive_error_count}/{max_consecutive_errors}）")
+
+    if state.consecutive_error_count >= max_consecutive_errors:
+        final_msg = f"连续执行错误达到{max_consecutive_errors}次，任务已停止"
+        app.log(final_msg)
+        send_windows_notification("自动点击工具 - 任务停止", final_msg)
+        app.stop_flag = True
+        app.root.after(0, app._stop)
+        return True
+
+    return False
+
 
 def worker(app):
-    stop_execution = False
     global current_task_index
-    current_task_index = 0
-    consecutive_error_count = 0
-    scheduled_once_triggered = False
-    stop_source = ""
-    task_continuous_match = {}
-    cached_target_window = None
-    config_cache = None
-    config_cache_time = 0.0
+    state = _WorkerState()
+    worker_gen = app.worker_generation
     screenshot = None
     screenshot_gray = None
-
-    worker_gen = app.worker_generation
 
     while not app.stop_flag:
         if worker_gen != app.worker_generation:
@@ -43,27 +294,10 @@ def worker(app):
         error_msg = ""
 
         try:
-            now_ts = time.time()
-            if config_cache is None or now_ts - config_cache_time > 2.0:
-                main_config = configparser.ConfigParser()
-                main_config.read(MAIN_CONFIG_PATH, encoding="utf-8")
-                config_cache = main_config
-                config_cache_time = now_ts
-            else:
-                main_config = config_cache
-
-            freq = float(main_config["GENERAL"]["recognition_frequency"])
-            start_time_str = main_config["GENERAL"]["next_start_time"]
-            task_group = main_config["TemplateMatchConfig"]["current_task_group"]
-            max_consecutive_errors = int(main_config["GENERAL"]["max_execution_errors"])
-            enable_schedule = main_config["GENERAL"].getboolean("enable_schedule")
-            schedule_mode = main_config["GENERAL"]["schedule_mode"]
-
-            target_window_title = main_config["GENERAL"].get("target_window_title", "").strip()
-            target_program_name = main_config["GENERAL"].get("target_program_name", "").strip()
-
-            screenshot_mode = main_config["GENERAL"]["screenshot_mode"]
-            adb_device_serial = main_config["ADBConfig"]["adb_device_serial"]
+            main_config = _get_main_config(state)
+            cfg = _read_common_config(main_config, "TemplateMatchConfig", "current_task_group")
+            freq = cfg["freq"]
+            max_consecutive_errors = cfg["max_consecutive_errors"]
 
             try:
                 match_step = float(main_config["TemplateMatchConfig"].get("template_match_step", "0.05"))
@@ -77,108 +311,45 @@ def worker(app):
             except ValueError:
                 match_threshold = 0.9
 
-            click_mode = main_config["GENERAL"]["click_mode"]
-
-            adb_usage_mode = main_config["ADBConfig"].get("adb_usage_mode", "1")
-            action_config = {
-                "adb_device_serial": adb_device_serial,
-                "adb_usage_mode": adb_usage_mode,
-            }
-
-            now = datetime.datetime.now()
-            need_wait = False
-
-            if enable_schedule and not (schedule_mode == "once" and scheduled_once_triggered):
-                try:
-                    target_time = datetime.datetime.strptime(start_time_str, "%H:%M:%S").replace(
-                        year=now.year, month=now.month, day=now.day,
-                    )
-
-                    if now < target_time:
-                        wait_sec = (target_time - now).total_seconds()
-                        app.log(f"【定时等待】{schedule_mode}模式，距离{start_time_str}还有 {wait_sec:.1f} 秒")
-                        time.sleep(min(wait_sec, freq))
-                        need_wait = True
-                    else:
-                        need_wait = False
-                        if schedule_mode == "once":
-                            app.log(f"【定时触发】仅一次模式已触发（{start_time_str}）")
-                            scheduled_once_triggered = True
-                        else:
-                            target_time += datetime.timedelta(days=1)
-                            app.log(f"【定时触发】始终模式已触发，下次：{target_time.strftime('%H:%M:%S')}")
-                except ValueError:
-                    is_normal_execution = False
-                    error_msg = f"定时时间格式错误（{start_time_str}）"
-                    app.log(f"⚠️ {error_msg}")
+            need_wait, is_normal_execution, error_msg = _wait_for_schedule(
+                app, state, freq, cfg["start_time_str"], cfg["enable_schedule"], cfg["schedule_mode"],
+            )
 
             if not need_wait:
-                target_window = None
-                if cached_target_window is not None:
-                    try:
-                        hwnd = cached_target_window._hWnd
-                        if is_window_visible(hwnd):
-                            title_valid = True
-                            if target_window_title:
-                                current_title = win32gui.GetWindowText(hwnd)
-                                if target_window_title not in current_title:
-                                    app.log(f"缓存窗口标题已变更（预期包含'{target_window_title}'，当前：'{current_title}'），重新枚举...")
-                                    title_valid = False
-
-                            if title_valid:
-                                target_window = cached_target_window
-                            else:
-                                cached_target_window = None
-                        else:
-                            app.log(f"缓存窗口失效（句柄：{hwnd}），重新枚举目标窗口...")
-                            cached_target_window = None
-                    except Exception as e:
-                        app.log(f"缓存窗口访问异常：{e}，重新枚举...")
-                        cached_target_window = None
-
-                if target_window is None:
-                    target_window = get_target_window_from_config()
-                    cached_target_window = target_window
+                target_window = _resolve_target_window(app, state, cfg["target_window_title"])
 
                 if not target_window:
                     is_normal_execution = False
                     error_msg = "未找到目标程序窗口（请检查配置的进程/标题关键词）"
-                    app.log(f"执行错误：{error_msg}（连续错误：{consecutive_error_count + 1}/{max_consecutive_errors}）")
+                    _log_execution_error(app, state, error_msg, max_consecutive_errors)
                 else:
                     try:
-                        window_text = win32gui.GetWindowText(target_window._hWnd)
-                        window_handle = target_window._hWnd
-                        client_left, client_top, client_width, client_height = get_window_client_rect(target_window._hWnd)
-                        app.log(f"✅ 找到目标窗口 - 标题：{window_text} | 句柄：{window_handle} | 客户区位置/尺寸：({client_left},{client_top}) {client_width}x{client_height}")
+                        _log_target_window(app, target_window)
 
-                        task_path = os.path.join(TASKS_DIR, f"{task_group}.json")
-                        if not os.path.exists(task_path):
-                            init_task_config(task_group)
-                        with open(task_path, "r", encoding="utf-8") as f:
-                            task_config = json.load(f)
+                        task_config, task_list = _load_task_config(
+                            cfg["task_group"], TASKS_DIR, init_task_config, "ref_images",
+                        )
 
                         task_error = False
-                        stop_execution = False
+                        state.stop_execution = False
 
-                        task_list = [k for k, v in task_config.items() if not k.startswith("_") and isinstance(v, dict) and "ref_images" in v]
+                        while current_task_index < len(task_list) and not state.stop_execution:
+                            task_name = task_list[current_task_index]
 
-                        while current_task_index < len(task_list) and not stop_execution:
-                            screenshot = capture_window(target_window, screenshot_mode=screenshot_mode, adb_device_serial=adb_device_serial)
-                            if screenshot is None:
+                            screenshot, screenshot_gray, captured = _capture_task_screenshot(
+                                app, state, target_window,
+                                cfg["screenshot_mode"], cfg["adb_device_serial"],
+                                task_name, max_consecutive_errors, to_gray=True,
+                            )
+                            if not captured:
                                 is_normal_execution = False
                                 error_msg = "窗口截图失败"
-                                app.log(f"执行错误：{error_msg}（连续错误：{consecutive_error_count + 1}/{max_consecutive_errors}）")
                                 task_error = True
                                 break
-                            else:
-                                app.log(f"✅ 任务[{task_list[current_task_index]}]截图成功 - 尺寸：{screenshot.shape[1]}x{screenshot.shape[0]}")
-                                screenshot_gray = cv2.cvtColor(screenshot, cv2.COLOR_BGR2GRAY)
 
                             if app.stop_flag:
-                                stop_execution = True
+                                state.stop_execution = True
                                 break
-
-                            task_name = task_list[current_task_index]
 
                             try:
                                 task = task_config[task_name]
@@ -206,8 +377,8 @@ def worker(app):
                                         run_on_match = ref_branch.get("run_on_match", True)
 
                                         branch_key = f"{task_name}_branch{branch_idx}"
-                                        if branch_key not in task_continuous_match:
-                                            task_continuous_match[branch_key] = 0
+                                        if branch_key not in state.task_continuous_match:
+                                            state.task_continuous_match[branch_key] = 0
 
                                         image_config = ref_branch["image"]
                                         is_match = False
@@ -287,16 +458,16 @@ def worker(app):
 
                                         if run_on_match:
                                             if is_match:
-                                                task_continuous_match[branch_key] += 1
+                                                state.task_continuous_match[branch_key] += 1
                                             else:
-                                                task_continuous_match[branch_key] = 0
+                                                state.task_continuous_match[branch_key] = 0
                                         else:
                                             if not is_match:
-                                                task_continuous_match[branch_key] += 1
+                                                state.task_continuous_match[branch_key] += 1
                                             else:
-                                                task_continuous_match[branch_key] = 0
+                                                state.task_continuous_match[branch_key] = 0
 
-                                        current_continuous = task_continuous_match[branch_key]
+                                        current_continuous = state.task_continuous_match[branch_key]
                                         match_type = "正向匹配" if run_on_match else "反向匹配"
 
                                         if isinstance(image_config, str):
@@ -319,47 +490,16 @@ def worker(app):
 
                                 app.log(f"任务[{task_name}]分支{matched_branch_idx}：开始执行{len(matched_branch.get('actions', []))}个动作...")
 
-                                jump_triggered = False
                                 actions = matched_branch.get("actions", [])
 
-                                for action in actions:
-                                    if not isinstance(action, dict) or "type" not in action or "params" not in action:
-                                        app.log(f"⚠️ 任务[{task_name}]动作格式错误，跳过：{action}")
-                                        continue
-                                    action_type = action["type"]
-                                    params = action["params"]
+                                state.stop_execution, jump_triggered, state.stop_source = _run_actions(
+                                    app, target_window, task_name, actions, task_list,
+                                    cfg["click_mode"], cfg["action_config"], state.stop_source,
+                                )
 
-                                    if app.stop_flag:
-                                        stop_execution = True
-                                        app.log("  - 检测到停止指令，终止当前动作执行")
-                                        break
+                                state.task_continuous_match.clear()
 
-                                    result = execute_action(target_window, action_type, params, stop_flag=app.stop_flag, click_mode=click_mode, action_config=action_config)
-
-                                    if isinstance(result, tuple):
-                                        log_msg = result[0]
-                                    else:
-                                        log_msg = result
-                                    app.log(f"  - {log_msg}")
-
-                                    if isinstance(result, tuple):
-                                        if len(result) >= 2 and result[1]:
-                                            stop_execution = True
-                                            if len(result) >= 3 and result[2] == "stop_action":
-                                                stop_source = "stop_action"
-                                            app.root.after(0, lambda: app._stop(is_manual=False))
-                                            app.stop_flag = True
-                                            break
-
-                                        if len(result) == 3 and not result[1]:
-                                            current_task_index = result[2]
-                                            current_task_index = max(0, min(current_task_index, len(task_list) - 1))
-                                            jump_triggered = True
-                                            break
-
-                                task_continuous_match.clear()
-
-                                if not jump_triggered and not stop_execution:
+                                if not jump_triggered and not state.stop_execution:
                                     current_task_index += 1
 
                             except Exception as e:
@@ -370,46 +510,27 @@ def worker(app):
 
                         if task_error:
                             is_normal_execution = False
-                            app.log(f"执行错误：{error_msg}（连续错误：{consecutive_error_count + 1}/{max_consecutive_errors}）")
+                            _log_execution_error(app, state, error_msg, max_consecutive_errors)
                     except Exception as e:
                         is_normal_execution = False
                         error_msg = f"窗口操作失败：{str(e)}"
-                        app.log(f"执行错误：{error_msg}（连续错误：{consecutive_error_count + 1}/{max_consecutive_errors}）")
+                        _log_execution_error(app, state, error_msg, max_consecutive_errors)
 
-            if is_normal_execution:
-                if consecutive_error_count > 0:
-                    app.log(f"✅ 执行正常，连续错误计数器已重置为0（之前：{consecutive_error_count}）")
-                consecutive_error_count = 0
-            else:
-                consecutive_error_count += 1
+            _record_loop_result(app, state, is_normal_execution)
 
-            if consecutive_error_count >= max_consecutive_errors:
-                final_msg = f"连续执行错误达到{max_consecutive_errors}次，任务已停止"
-                app.log(final_msg)
-                send_windows_notification("自动点击工具 - 任务停止", final_msg)
-                app.stop_flag = True
-                app.root.after(0, lambda: app._stop(is_manual=False))
+            if _stop_after_consecutive_errors(app, state, max_consecutive_errors, "任务已停止"):
                 break
 
             if not need_wait:
                 app.stop_event.wait(timeout=freq)
 
         except Exception as e:
-            is_normal_execution = False
-            error_msg = str(e)
-            consecutive_error_count += 1
-            app.log(f"❌ 未预期的执行错误：{error_msg}（连续错误：{consecutive_error_count}/{max_consecutive_errors}）")
-
-            if consecutive_error_count >= max_consecutive_errors:
-                final_msg = f"连续执行错误达到{max_consecutive_errors}次，任务已停止"
-                app.log(final_msg)
-                send_windows_notification("自动点击工具 - 任务停止", final_msg)
-                app.stop_flag = True
-                app.root.after(0, app._stop)
+            if _handle_unexpected_error(app, state, str(e), max_consecutive_errors):
                 break
-            if stop_source == "stop_action":
+
+            if state.stop_source == "stop_action":
                 app.log("🛑 【指令停止】由stop动作指令触发，程序已停止")
-            elif app.stop_flag and stop_source == "":
+            elif app.stop_flag and state.stop_source == "":
                 app.log("🛑 【手动停止】用户手动触发，程序已停止")
             else:
                 app.log("🛑 程序已停止")
@@ -438,19 +559,10 @@ def _bbox_in_region(bbox, rx, ry, rw, rh):
 
 
 def worker_ocr(app):
-    stop_execution = False
     global current_task_index
-    current_task_index = 0
-    consecutive_error_count = 0
-    scheduled_once_triggered = False
-    stop_source = ""
-    task_continuous_match = {}
-    cached_target_window = None
-    config_cache = None
-    config_cache_time = 0.0
-    screenshot = None
-
+    state = _WorkerState()
     worker_gen = app.worker_generation
+    screenshot = None
 
     ocr_engine = OCREngine()
     ocr_engine.configure(
@@ -469,138 +581,68 @@ def worker_ocr(app):
         error_msg = ""
 
         try:
-            now_ts = time.time()
-            if config_cache is None or now_ts - config_cache_time > 2.0:
-                main_config = configparser.ConfigParser()
-                main_config.read(MAIN_CONFIG_PATH, encoding="utf-8")
-                config_cache = main_config
-                config_cache_time = now_ts
-            else:
-                main_config = config_cache
+            main_config = _get_main_config(state)
+            cfg = _read_common_config(main_config, "OCRConfig", "current_ocr_task")
+            freq = cfg["freq"]
+            max_consecutive_errors = cfg["max_consecutive_errors"]
 
-            freq = float(main_config["GENERAL"]["recognition_frequency"])
-            start_time_str = main_config["GENERAL"]["next_start_time"]
-            task_group = main_config["OCRConfig"]["current_ocr_task"]
-            max_consecutive_errors = int(main_config["GENERAL"]["max_execution_errors"])
-            enable_schedule = main_config["GENERAL"].getboolean("enable_schedule")
-            schedule_mode = main_config["GENERAL"]["schedule_mode"]
-
-            target_window_title = main_config["GENERAL"].get("target_window_title", "").strip()
-            target_program_name = main_config["GENERAL"].get("target_program_name", "").strip()
-
-            screenshot_mode = main_config["GENERAL"]["screenshot_mode"]
-            adb_device_serial = main_config["ADBConfig"]["adb_device_serial"]
-
-            click_mode = main_config["GENERAL"]["click_mode"]
-
-            adb_usage_mode = main_config["ADBConfig"].get("adb_usage_mode", "1")
-            action_config = {
-                "adb_device_serial": adb_device_serial,
-                "adb_usage_mode": adb_usage_mode,
-            }
-
-            now = datetime.datetime.now()
-            need_wait = False
-
-            if enable_schedule and not (schedule_mode == "once" and scheduled_once_triggered):
-                try:
-                    target_time = datetime.datetime.strptime(start_time_str, "%H:%M:%S").replace(
-                        year=now.year, month=now.month, day=now.day,
-                    )
-
-                    if now < target_time:
-                        wait_sec = (target_time - now).total_seconds()
-                        app.log(f"【定时等待】{schedule_mode}模式，距离{start_time_str}还有 {wait_sec:.1f} 秒")
-                        time.sleep(min(wait_sec, freq))
-                        need_wait = True
-                    else:
-                        need_wait = False
-                        if schedule_mode == "once":
-                            app.log(f"【定时触发】仅一次模式已触发（{start_time_str}）")
-                            scheduled_once_triggered = True
-                        else:
-                            target_time += datetime.timedelta(days=1)
-                            app.log(f"【定时触发】始终模式已触发，下次：{target_time.strftime('%H:%M:%S')}")
-                except ValueError:
-                    is_normal_execution = False
-                    error_msg = f"定时时间格式错误（{start_time_str}）"
-                    app.log(f"⚠️ {error_msg}")
+            need_wait, is_normal_execution, error_msg = _wait_for_schedule(
+                app, state, freq, cfg["start_time_str"], cfg["enable_schedule"], cfg["schedule_mode"],
+            )
 
             if not need_wait:
-                target_window = None
-                if cached_target_window is not None:
-                    try:
-                        hwnd = cached_target_window._hWnd
-                        if is_window_visible(hwnd):
-                            title_valid = True
-                            if target_window_title:
-                                current_title = win32gui.GetWindowText(hwnd)
-                                if target_window_title not in current_title:
-                                    app.log(f"缓存窗口标题已变更（预期包含'{target_window_title}'，当前：'{current_title}'），重新枚举...")
-                                    title_valid = False
-
-                            if title_valid:
-                                target_window = cached_target_window
-                            else:
-                                cached_target_window = None
-                        else:
-                            app.log(f"缓存窗口失效（句柄：{hwnd}），重新枚举目标窗口...")
-                            cached_target_window = None
-                    except Exception as e:
-                        app.log(f"缓存窗口访问异常：{e}，重新枚举...")
-                        cached_target_window = None
-
-                if target_window is None:
-                    target_window = get_target_window_from_config()
-                    cached_target_window = target_window
+                target_window = _resolve_target_window(app, state, cfg["target_window_title"])
 
                 if not target_window:
                     is_normal_execution = False
                     error_msg = "未找到目标程序窗口（请检查配置的进程/标题关键词）"
-                    app.log(f"执行错误：{error_msg}（连续错误：{consecutive_error_count + 1}/{max_consecutive_errors}）")
+                    _log_execution_error(app, state, error_msg, max_consecutive_errors)
                 else:
                     try:
-                        window_text = win32gui.GetWindowText(target_window._hWnd)
-                        window_handle = target_window._hWnd
-                        client_left, client_top, client_width, client_height = get_window_client_rect(target_window._hWnd)
-                        app.log(f"✅ 找到目标窗口 - 标题：{window_text} | 句柄：{window_handle} | 客户区位置/尺寸：({client_left},{client_top}) {client_width}x{client_height}")
+                        _log_target_window(app, target_window)
 
-                        task_path = os.path.join(TASK_OCR_DIR, f"{task_group}.json")
-                        if not os.path.exists(task_path):
-                            init_ocr_task_config(task_group)
-                        with open(task_path, "r", encoding="utf-8") as f:
-                            task_config = json.load(f)
+                        task_config, task_list = _load_task_config(
+                            cfg["task_group"], TASK_OCR_DIR, init_ocr_task_config, "targets",
+                        )
 
                         task_error = False
-                        stop_execution = False
+                        state.stop_execution = False
 
-                        task_list = [k for k, v in task_config.items() if not k.startswith("_") and isinstance(v, dict) and "targets" in v]
+                        while current_task_index < len(task_list) and not state.stop_execution:
+                            task_name = task_list[current_task_index]
 
-                        while current_task_index < len(task_list) and not stop_execution:
-                            screenshot = capture_window(target_window, screenshot_mode=screenshot_mode, adb_device_serial=adb_device_serial)
-                            if screenshot is None:
+                            screenshot, _, captured = _capture_task_screenshot(
+                                app, state, target_window,
+                                cfg["screenshot_mode"], cfg["adb_device_serial"],
+                                task_name, max_consecutive_errors, to_gray=False,
+                            )
+                            if not captured:
                                 is_normal_execution = False
                                 error_msg = "窗口截图失败"
-                                app.log(f"执行错误：{error_msg}（连续错误：{consecutive_error_count + 1}/{max_consecutive_errors}）")
                                 task_error = True
                                 break
-                            else:
-                                app.log(f"✅ 任务[{task_list[current_task_index]}]截图成功 - 尺寸：{screenshot.shape[1]}x{screenshot.shape[0]}")
 
                             if app.stop_flag:
-                                stop_execution = True
+                                state.stop_execution = True
                                 break
-
-                            task_name = task_list[current_task_index]
 
                             try:
                                 task = task_config[task_name]
 
+                                # 任务级 OCR 设置：只在设置内容变化时重新应用，
+                                # 避免每轮调用 configure(language=...) 触发模型重载
                                 if "ocr_settings" in task:
-                                    try:
-                                        ocr_engine.apply_ocr_settings(task)
-                                    except Exception as e:
-                                        app.log(f"⚠️ 任务[{task_name}]应用OCR设置失败：{e}")
+                                    settings_snapshot = task.get("ocr_settings") or {}
+                                    settings_key = json.dumps(
+                                        settings_snapshot, sort_keys=True,
+                                        ensure_ascii=False, default=str,
+                                    )
+                                    if settings_key != state.ocr_settings_key:
+                                        try:
+                                            ocr_engine.apply_ocr_settings(task)
+                                            state.ocr_settings_key = settings_key
+                                        except Exception as e:
+                                            app.log(f"⚠️ 任务[{task_name}]应用OCR设置失败：{e}")
 
                                 targets = task.get("targets", [])
                                 if not targets:
@@ -619,6 +661,8 @@ def worker_ocr(app):
                                 ocr_full_results = []
 
                                 if not ignore_occlusion:
+                                    if not ocr_engine.is_ready():
+                                        app.log("⏳ 正在加载 OCR 模型（首次较慢），请稍候...")
                                     processed_full = ocr_engine._preprocess_image(screenshot)
                                     ocr_full_results = ocr_engine.recognize_preprocessed(processed_full)
 
@@ -640,8 +684,8 @@ def worker_ocr(app):
                                     reverse_match = target.get("reverse_match", False)
 
                                     target_key = f"ocr_{task_name}_target{target_idx}"
-                                    if target_key not in task_continuous_match:
-                                        task_continuous_match[target_key] = 0
+                                    if target_key not in state.task_continuous_match:
+                                        state.task_continuous_match[target_key] = 0
 
                                     # 从共享的 OCR 结果中按 region 过滤文字
                                     region = target.get("region", None)
@@ -708,11 +752,11 @@ def worker_ocr(app):
                                     effective_match = (not reverse_match and is_match) or (reverse_match and not is_match)
 
                                     if effective_match:
-                                        task_continuous_match[target_key] += 1
+                                        state.task_continuous_match[target_key] += 1
                                     else:
-                                        task_continuous_match[target_key] = 0
+                                        state.task_continuous_match[target_key] = 0
 
-                                    current_continuous = task_continuous_match[target_key]
+                                    current_continuous = state.task_continuous_match[target_key]
                                     match_type = "正向匹配" if not reverse_match else "反向匹配"
                                     region_desc = f"区域{region}" if region else "全图"
 
@@ -738,47 +782,16 @@ def worker_ocr(app):
                                 matched_desc = matched_target.get("desc", str(matched_target_idx))
                                 app.log(f"任务[{task_name}]目标{matched_target_idx}('{matched_desc}')：开始执行{len(matched_target.get('actions', []))}个动作...")
 
-                                jump_triggered = False
                                 actions = matched_target.get("actions", [])
 
-                                for action in actions:
-                                    if not isinstance(action, dict) or "type" not in action or "params" not in action:
-                                        app.log(f"⚠️ 任务[{task_name}]动作格式错误，跳过：{action}")
-                                        continue
-                                    action_type = action["type"]
-                                    params = action["params"]
+                                state.stop_execution, jump_triggered, state.stop_source = _run_actions(
+                                    app, target_window, task_name, actions, task_list,
+                                    cfg["click_mode"], cfg["action_config"], state.stop_source,
+                                )
 
-                                    if app.stop_flag:
-                                        stop_execution = True
-                                        app.log("  - 检测到停止指令，终止当前动作执行")
-                                        break
+                                state.task_continuous_match.clear()
 
-                                    result = execute_action(target_window, action_type, params, stop_flag=app.stop_flag, click_mode=click_mode, action_config=action_config)
-
-                                    if isinstance(result, tuple):
-                                        log_msg = result[0]
-                                    else:
-                                        log_msg = result
-                                    app.log(f"  - {log_msg}")
-
-                                    if isinstance(result, tuple):
-                                        if len(result) >= 2 and result[1]:
-                                            stop_execution = True
-                                            if len(result) >= 3 and result[2] == "stop_action":
-                                                stop_source = "stop_action"
-                                            app.root.after(0, lambda: app._stop(is_manual=False))
-                                            app.stop_flag = True
-                                            break
-
-                                        if len(result) == 3 and not result[1]:
-                                            current_task_index = result[2]
-                                            current_task_index = max(0, min(current_task_index, len(task_list) - 1))
-                                            jump_triggered = True
-                                            break
-
-                                task_continuous_match.clear()
-
-                                if not jump_triggered and not stop_execution:
+                                if not jump_triggered and not state.stop_execution:
                                     current_task_index += 1
 
                             except Exception as e:
@@ -789,47 +802,27 @@ def worker_ocr(app):
 
                         if task_error:
                             is_normal_execution = False
-                            app.log(f"执行错误：{error_msg}（连续错误：{consecutive_error_count + 1}/{max_consecutive_errors}）")
+                            _log_execution_error(app, state, error_msg, max_consecutive_errors)
                     except Exception as e:
                         is_normal_execution = False
                         error_msg = f"窗口操作失败：{str(e)}"
-                        app.log(f"执行错误：{error_msg}（连续错误：{consecutive_error_count + 1}/{max_consecutive_errors}）")
+                        _log_execution_error(app, state, error_msg, max_consecutive_errors)
 
-            if is_normal_execution:
-                if consecutive_error_count > 0:
-                    app.log(f"✅ 执行正常，连续错误计数器已重置为0（之前：{consecutive_error_count}）")
-                consecutive_error_count = 0
-            else:
-                consecutive_error_count += 1
+            _record_loop_result(app, state, is_normal_execution)
 
-            if consecutive_error_count >= max_consecutive_errors:
-                final_msg = f"连续执行错误达到{max_consecutive_errors}次，OCR任务已停止"
-                app.log(final_msg)
-                send_windows_notification("自动点击工具 - 任务停止", final_msg)
-                app.stop_flag = True
-                app.root.after(0, lambda: app._stop(is_manual=False))
+            if _stop_after_consecutive_errors(app, state, max_consecutive_errors, "OCR任务已停止"):
                 break
 
             if not need_wait:
                 app.stop_event.wait(timeout=freq)
 
         except Exception as e:
-            is_normal_execution = False
-            error_msg = str(e)
-            consecutive_error_count += 1
-            app.log(f"❌ 未预期的执行错误：{error_msg}（连续错误：{consecutive_error_count}/{max_consecutive_errors}）")
-
-            if consecutive_error_count >= max_consecutive_errors:
-                final_msg = f"连续执行错误达到{max_consecutive_errors}次，任务已停止"
-                app.log(final_msg)
-                send_windows_notification("自动点击工具 - 任务停止", final_msg)
-                app.stop_flag = True
-                app.root.after(0, app._stop)
+            if _handle_unexpected_error(app, state, str(e), max_consecutive_errors):
                 break
 
-    if stop_source == "stop_action":
+    if state.stop_source == "stop_action":
         app.log("🛑 【指令停止】由stop动作指令触发，OCR程序已停止")
-    elif app.stop_flag and stop_source == "":
+    elif app.stop_flag and state.stop_source == "":
         app.log("🛑 【手动停止】用户手动触发，OCR程序已停止")
     else:
         app.log("🛑 OCR程序已停止")
@@ -843,5 +836,6 @@ def worker_ocr(app):
         del ocr_engine
     except Exception:
         pass
-    cleanup_ocr_reader()
+    # 模型由模块级缓存持有，任务停止时不再卸载（留给关窗 / 切换设备时释放），
+    # 避免频繁启停任务反复重载模型
     gc.collect()

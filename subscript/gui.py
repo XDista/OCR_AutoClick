@@ -24,7 +24,7 @@ from theme.theme_manager import (
     save_theme_config,
     CustomNotebook,
 )
-from ocr_engine import OCREngine, cleanup_ocr_reader
+from ocr_engine import OCREngine, cleanup_ocr_reader, has_loaded_reader
 from ocr_test import OCRTest
 from img_match_test import ImgMatchTest
 from project_paths import BASE_DIR, MAIN_CONFIG_PATH, TASKS_DIR
@@ -765,6 +765,7 @@ class AutoClickGUI:
         def _on_ocr_lang_change(*args):
             lang = self.ocr_lang_var.get()
             self.ocr_engine.configure(language=lang)
+            self.ocr_lang = lang  # 同步给工作线程（worker_ocr 启动时读取）
             self._save_ocr_config_key("ocr_language", lang)
             self.log(f"✅ 识别语言已切换为：{lang}")
         self.ocr_lang_var.trace_add("write", _on_ocr_lang_change)
@@ -787,6 +788,7 @@ class AutoClickGUI:
             val = round(float(value), 2)
             self.ocr_conf_label.config(text=f"{val:.2f}")
             self.ocr_engine.configure(confidence_threshold=val)
+            self.ocr_conf = val  # 同步给工作线程（worker_ocr 启动时读取）
 
         def _on_ocr_conf_release(value):
             """松开滑块时：写入配置文件并记录日志"""
@@ -813,6 +815,7 @@ class AutoClickGUI:
             display_name = self.ocr_device_var.get()
             device = getattr(self, '_device_name_map', {}).get(display_name, display_name)
             self.ocr_engine.configure(device=device)
+            self.ocr_device = device  # 同步给工作线程（worker_ocr 启动时读取）
             self._save_ocr_config_key("ocr_device", device)
             self.log(f"✅ 加速设备已切换为：{display_name}")
         self.ocr_device_var.trace_add("write", _on_ocr_device_change)
@@ -928,10 +931,9 @@ class AutoClickGUI:
                                        command=self._ocr_test)
         self.ocr_test_btn.grid(row=0, column=2, padx=(20, 2), pady=3, sticky="w")
 
-        self.ocr_stop_btn = ttk.Button(ocr_pre_frame, text="停止",
-                                       command=self._stop_ocr_test,
-                                       state=tk.DISABLED)
-        self.ocr_stop_btn.grid(row=0, column=3, padx=2, pady=3, sticky="w")
+        self.ocr_unload_btn = ttk.Button(ocr_pre_frame, text="卸载OCR模型",
+                                         command=self._unload_ocr_model)
+        self.ocr_unload_btn.grid(row=0, column=3, padx=2, pady=3, sticky="w")
 
         _refresh_ocr_tasks()
 
@@ -1554,7 +1556,8 @@ class AutoClickGUI:
     def _toggle_schedule_widgets(self):
         state = tk.NORMAL if self.enable_schedule_var.get() else tk.DISABLED
         self.schedule_time_entry.config(state=state)
-        self.schedule_mode_combobox.config(state=state if self.enable_schedule_var.get() else "readonly")
+        # 运行模式只允许从下拉列表中选择，始终保持 readonly（禁止手动输入）
+        self.schedule_mode_combobox.config(state="readonly")
 
     def _load_schedule_config(self):
         main_config = configparser.ConfigParser()
@@ -1576,7 +1579,7 @@ class AutoClickGUI:
         else:
             self.click_mode_combobox.current(0)
 
-            self._toggle_schedule_widgets()
+        self._toggle_schedule_widgets()
 
     def _save_schedule_config(self):
         time_str = self.schedule_time_var.get().strip()
@@ -1824,7 +1827,6 @@ class AutoClickGUI:
         language = ",".join(ocr_cfg["language"]) if isinstance(ocr_cfg["language"], list) else ocr_cfg["language"]
 
         self.ocr_test_btn.config(state=tk.DISABLED)
-        self.ocr_stop_btn.config(state=tk.NORMAL)
 
         self._ocr_test_instance = OCRTest(
             hwnd=target_win._hWnd,
@@ -1843,16 +1845,27 @@ class AutoClickGUI:
         )
         self._ocr_test_instance.start()
 
-    def _stop_ocr_test(self):
-        """停止 OCR 测试"""
+    def _unload_ocr_model(self):
+        """卸载 OCR 模型（若正在 OCR 测试则先取消测试）"""
         if self._ocr_test_instance is not None:
             self._ocr_test_instance.cancel()
             self.log("⏹ OCR 测试停止请求已发出...")
 
+        had_model = has_loaded_reader()
+        try:
+            cleanup_ocr_reader()
+        except Exception as e:
+            self.log(f"⚠️ 卸载 OCR 模型失败：{e}")
+            return
+
+        if had_model:
+            self.log("🗑️ OCR 模型已卸载，下次识别时会重新加载")
+        else:
+            self.log("ℹ️ 当前没有已加载的 OCR 模型")
+
     def _on_ocr_test_complete(self, result):
         """OCR 测试完成回调（主线程）"""
         self.ocr_test_btn.config(state=tk.NORMAL)
-        self.ocr_stop_btn.config(state=tk.DISABLED)
         self._ocr_test_instance = None
 
         if result["status"] == "cancelled":
@@ -2037,7 +2050,6 @@ class AutoClickGUI:
         self.start_btn.config(state=tk.NORMAL)
         self.stop_btn.config(state=tk.DISABLED)
         self.ocr_test_btn.config(state=tk.NORMAL)
-        self.ocr_stop_btn.config(state=tk.DISABLED)
         if is_manual:
             self.log("🛑 用户手动停止任务")
         else:

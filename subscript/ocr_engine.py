@@ -201,18 +201,33 @@ def is_reader_ready(device="cpu", rapidocr_params=None):
             and _ocr_reader_params == params)
 
 
-def cleanup_ocr_reader():
-    """显式释放模块级缓存的 OCR Reader（退出时调用）"""
+def _invalidate_reader():
+    """统一的 Reader 失效路径：加锁销毁 + 尝试释放显存
+
+    注意：本函数自己获取 _reader_lock，调用方不得已持有该锁
+    （_get_reader 内部的销毁逻辑因已持锁而没有复用本函数）。
+    """
     global _ocr_reader, _ocr_reader_device, _ocr_reader_providers, _ocr_reader_params
     with _reader_lock:
-        if _ocr_reader is not None:
-            del _ocr_reader
-            _ocr_reader = None
-            _ocr_reader_device = None
-            _ocr_reader_providers = None
-            _ocr_reader_params = None
-            gc.collect()
-            _release_onnx_gpu_memory()
+        if _ocr_reader is None:
+            return
+        del _ocr_reader
+        _ocr_reader = None
+        _ocr_reader_device = None
+        _ocr_reader_providers = None
+        _ocr_reader_params = None
+        gc.collect()
+        _release_onnx_gpu_memory()
+
+
+def has_loaded_reader():
+    """当前是否有已加载的 Reader（只查询，不触发加载）"""
+    return _ocr_reader is not None
+
+
+def cleanup_ocr_reader():
+    """显式释放模块级缓存的 OCR Reader（退出时调用）"""
+    _invalidate_reader()
 
 
 # ==================== 图像预处理 ====================
@@ -347,6 +362,9 @@ class OCREngine:
                   preprocess=None, rapidocr_params=None):
         """配置 OCR 参数
 
+        参数只在**实际发生变化**时才失效已缓存的 Reader，
+        避免每次启动任务都用相同参数重建模型。
+
         :param language: 语言代码列表，如 ['ch_sim', 'en']
                          兼容旧 EasyOCR / Tesseract 格式，自动转换
         :param confidence_threshold: 置信度阈值 (0~1)
@@ -355,29 +373,29 @@ class OCREngine:
         :param rapidocr_params: RapidOCR 库参数 dict（rec_batch_num / cls_batch_num /
                                 det_limit_type / det_limit_side_len / use_cls）
         """
-        global _ocr_reader, _ocr_reader_device, _ocr_reader_providers, _ocr_reader_params
+        needs_invalidate = False
+
         if language is not None:
-            self._language = self._normalize_language(language)
-            _ocr_reader = None
-            _ocr_reader_device = None
-            _ocr_reader_providers = None
-            _ocr_reader_params = None
+            new_language = self._normalize_language(language)
+            if new_language != self._language:
+                self._language = new_language
+                needs_invalidate = True
         if confidence_threshold is not None:
             self._confidence_threshold = confidence_threshold
         if device is not None and device != self._device:
             self._device = device
-            _ocr_reader = None
-            _ocr_reader_device = None
-            _ocr_reader_providers = None
-            _ocr_reader_params = None
+            needs_invalidate = True
         if preprocess is not None:
             self._preprocess.update(preprocess)
         if rapidocr_params is not None:
-            self._rapidocr_params.update(rapidocr_params)
-            _ocr_reader = None
-            _ocr_reader_device = None
-            _ocr_reader_providers = None
-            _ocr_reader_params = None
+            new_params = dict(self._rapidocr_params)
+            new_params.update(rapidocr_params)
+            if new_params != self._rapidocr_params:
+                self._rapidocr_params = new_params
+                needs_invalidate = True
+
+        if needs_invalidate:
+            _invalidate_reader()
 
     @staticmethod
     def _normalize_language(lang):
@@ -412,6 +430,10 @@ class OCREngine:
             "preprocess": dict(self._preprocess),
             "rapidocr": dict(self._rapidocr_params),
         }
+
+    def is_ready(self):
+        """当前配置对应的 Reader 是否已加载（只查询，不触发加载）"""
+        return is_reader_ready(self._device, rapidocr_params=self._rapidocr_params)
 
     def gpu_summary(self, force_refresh=False):
         """返回 GPU 加速状态摘要
