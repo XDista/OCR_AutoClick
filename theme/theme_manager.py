@@ -79,6 +79,7 @@ LIGHT_COLORS = {
     "scrollbar_bg": "#F0F0F0",
     "log_bg": "#FFFFFF",
     "log_fg": "#000000",
+    "link_fg": "#0000FF",
 }
 
 DARK_COLORS = {
@@ -107,6 +108,7 @@ DARK_COLORS = {
     "scrollbar_bg": "#2D2D2D",
     "log_bg": "#1E1E1E",
     "log_fg": "#FFFFFF",
+    "link_fg": "#5CB8FF",
 }
 
 FONT_NAME = "Microsoft YaHei UI"
@@ -663,6 +665,42 @@ def apply_theme(root, theme_id=None):
 
     root.update_idletasks()
     return theme_id
+
+
+def apply_theme_to_window(window, theme_id=None):
+    """把当前主题应用到新建的顶层窗口（如 Toplevel 对话框）
+
+    apply_theme() 只在启动时对主窗口做过一次原生暗色处理；之后动态创建的
+    对话框不会自动继承，表现为标题栏、原生绘制的按钮（如“关闭”）仍是浅色。
+    本函数对指定窗口补做同样的处理，需在该窗口的控件创建完成之后调用。
+    """
+    if theme_id is None or theme_id not in THEMES:
+        theme_id = _current_theme_id if _current_theme_id in THEMES else DEFAULT_THEME
+
+    theme_data = THEMES[theme_id]
+    colors = theme_data["colors"]
+    is_dark = theme_data["theme_type"] == "dark"
+
+    try:
+        window.configure(bg=colors["window_bg"])
+    except Exception:
+        pass
+
+    try:
+        window.update_idletasks()  # 先让子控件完成映射，winfo_id() 才有效
+    except Exception:
+        pass
+
+    try:
+        hwnd = window.winfo_id()
+        if hwnd and hwnd != 0:
+            _set_windows_dark_mode(hwnd, is_dark)
+            _recursive_set_window_theme(window, is_dark)
+            _redraw_window(hwnd)
+    except Exception:
+        pass
+
+    return is_dark
 
 
 def _refresh_combobox_popdowns(parent, is_dark, colors):

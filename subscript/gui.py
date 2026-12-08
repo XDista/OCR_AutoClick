@@ -15,6 +15,7 @@ from theme.theme_manager import (
     apply_theme,
     apply_theme_to_log,
     apply_theme_to_log_scrollbar,
+    apply_theme_to_window,
     get_current_colors,
     get_log_colors,
     get_theme_names,
@@ -1543,6 +1544,9 @@ class AutoClickGUI:
 
         ttk.Button(top, text="保存", command=save).grid(row=4, column=0, padx=10, pady=10)
 
+        # 应用当前主题，避免深色模式下标题栏/原生按钮保持浅色
+        apply_theme_to_window(top)
+
     def _toggle_auto_scroll(self):
         self.auto_scroll = not self.auto_scroll
         if self.auto_scroll:
@@ -1668,6 +1672,9 @@ class AutoClickGUI:
                     padx=20, pady=15,
                     sticky="ew")
 
+        # 应用当前主题，避免深色模式下标题栏/原生按钮保持浅色
+        apply_theme_to_window(new_win)
+
         new_win.grab_set()
 
     def _edit_main_config(self):
@@ -1759,6 +1766,9 @@ class AutoClickGUI:
         save_btn.grid(row=2, column=0,
                     padx=20, pady=15,
                     sticky="ew")
+
+        # 应用当前主题，避免深色模式下标题栏/原生按钮保持浅色
+        apply_theme_to_window(new_win)
 
         new_win.grab_set()
 
@@ -2077,10 +2087,12 @@ class AutoClickGUI:
         self.log("📝 日志已清除！")
 
     def _show_about_dialog(self):
+        colors = get_current_colors()
         about_window = tk.Toplevel(self.root)
         about_window.title("关于")
         about_window.geometry(self._scale_geometry("500x400"))
         about_window.resizable(False, False)
+        about_window.configure(bg=colors["window_bg"])
 
         window_width = self._px(480)
         window_height = self._px(390)
@@ -2109,7 +2121,7 @@ class AutoClickGUI:
         ttk.Label(github_frame, text="项目GitHub主页：").pack(side='left', anchor='center')
 
         link_label = ttk.Label(github_frame, text="https://github.com/XDista/OCR_AutoClick",
-                             foreground="blue", cursor="hand2", font=('TkDefaultFont', 9, 'underline'))
+                             foreground=colors["link_fg"], cursor="hand2", font=('TkDefaultFont', 9, 'underline'))
         link_label.pack(side='left', anchor='center')
 
         def open_link(event):
@@ -2121,6 +2133,9 @@ class AutoClickGUI:
                  justify=tk.CENTER).pack(pady=(5, 10))
 
         ttk.Button(content_frame, text="关闭", command=about_window.destroy).pack(pady=10)
+
+        # 应用当前主题（标题栏 + 原生绘制的按钮），与主窗口保持一致
+        apply_theme_to_window(about_window)
 
     _MAX_LOG_LINES = 5000
 
