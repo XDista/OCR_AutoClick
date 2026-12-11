@@ -30,6 +30,10 @@ class _WorkerState:
         self.stop_execution = False
         self.consecutive_error_count = 0
         self.scheduled_once_triggered = False
+        # 始终模式：本轮定时是否已激活（激活后持续运行直到任务组完成）
+        self.schedule_armed = False
+        # 始终模式：最近一轮触发所对应的日期（YYYY-MM-DD），当天已触发过则等明天，避免重复触发
+        self.schedule_done_date = None
         self.stop_source = ""
         self.task_continuous_match = {}
         self.cached_target_window = None
@@ -92,34 +96,68 @@ def _read_common_config(main_config, task_section, task_group_key):
 
 def _wait_for_schedule(app, state, freq, start_time_str, enable_schedule, schedule_mode):
     """定时等待 / 触发。返回 (need_wait, is_normal_execution, error_msg)。"""
+    global current_task_index
     now = datetime.datetime.now()
     need_wait = False
 
-    if enable_schedule and not (schedule_mode == "once" and state.scheduled_once_triggered):
-        try:
-            target_time = datetime.datetime.strptime(start_time_str, "%H:%M:%S").replace(
-                year=now.year, month=now.month, day=now.day,
-            )
+    if not enable_schedule:
+        return need_wait, True, ""
 
-            if now < target_time:
-                wait_sec = (target_time - now).total_seconds()
-                app.log(f"【定时等待】{schedule_mode}模式，距离{start_time_str}还有 {wait_sec:.1f} 秒")
-                time.sleep(min(wait_sec, freq))
-                need_wait = True
-            else:
-                need_wait = False
-                if schedule_mode == "once":
-                    app.log(f"【定时触发】仅一次模式已触发（{start_time_str}）")
-                    state.scheduled_once_triggered = True
-                else:
-                    target_time += datetime.timedelta(days=1)
-                    app.log(f"【定时触发】始终模式已触发，下次：{target_time.strftime('%H:%M:%S')}")
-        except ValueError:
-            error_msg = f"定时时间格式错误（{start_time_str}）"
-            app.log(f"⚠️ {error_msg}")
-            return need_wait, False, error_msg
+    # 仅一次模式触发后不再受定时约束，直接放行
+    if schedule_mode == "once" and state.scheduled_once_triggered:
+        return need_wait, True, ""
+
+    try:
+        target_time = datetime.datetime.strptime(start_time_str, "%H:%M:%S").replace(
+            year=now.year, month=now.month, day=now.day,
+        )
+    except ValueError:
+        error_msg = f"定时时间格式错误（{start_time_str}）"
+        app.log(f"⚠️ {error_msg}")
+        return need_wait, False, error_msg
+
+    if schedule_mode == "once":
+        if now < target_time:
+            wait_sec = (target_time - now).total_seconds()
+            app.log(f"【定时等待】{schedule_mode}模式，距离{start_time_str}还有 {wait_sec:.1f} 秒")
+            time.sleep(min(wait_sec, freq))
+            need_wait = True
+        else:
+            app.log(f"【定时触发】仅一次模式已触发（{start_time_str}）")
+            state.scheduled_once_triggered = True
+            current_task_index = 0
+        return need_wait, True, ""
+
+    # —— 始终模式：固定时刻触发；本轮未完成不打断，完成后等下一个固定点 ——
+    if state.schedule_armed:
+        # 本轮已激活，持续运行，即使跨过午夜也不等待
+        return need_wait, True, ""
+
+    today_str = now.strftime("%Y-%m-%d")
+    if state.schedule_done_date == today_str:
+        # 今天已完成过一轮，等待明天同一时刻
+        target_time += datetime.timedelta(days=1)
+
+    if now < target_time:
+        wait_sec = (target_time - now).total_seconds()
+        app.log(f"【定时等待】{schedule_mode}模式，距离{start_time_str}还有 {wait_sec:.1f} 秒")
+        time.sleep(min(wait_sec, freq))
+        need_wait = True
+    else:
+        state.schedule_armed = True
+        state.schedule_done_date = today_str
+        current_task_index = 0
+        app.log(f"【定时触发】始终模式已触发（{start_time_str}）")
 
     return need_wait, True, ""
+
+
+def _mark_schedule_round_complete(app, state):
+    """始终模式：本轮任务组全部完成，解除激活并等待下一个固定触发点。"""
+    if not state.schedule_armed:
+        return
+    state.schedule_armed = False
+    app.log("【定时完成】本轮任务已全部完成，等待下次触发")
 
 
 def _resolve_target_window(app, state, target_window_title):
@@ -511,6 +549,10 @@ def worker(app):
                         if task_error:
                             is_normal_execution = False
                             _log_execution_error(app, state, error_msg, max_consecutive_errors)
+
+                        if (not task_error and not state.stop_execution
+                                and current_task_index >= len(task_list)):
+                            _mark_schedule_round_complete(app, state)
                     except Exception as e:
                         is_normal_execution = False
                         error_msg = f"窗口操作失败：{str(e)}"
@@ -803,6 +845,10 @@ def worker_ocr(app):
                         if task_error:
                             is_normal_execution = False
                             _log_execution_error(app, state, error_msg, max_consecutive_errors)
+
+                        if (not task_error and not state.stop_execution
+                                and current_task_index >= len(task_list)):
+                            _mark_schedule_round_complete(app, state)
                     except Exception as e:
                         is_normal_execution = False
                         error_msg = f"窗口操作失败：{str(e)}"
