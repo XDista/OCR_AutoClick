@@ -457,7 +457,11 @@ class OCREngine:
                 needs_invalidate = True
 
         if needs_invalidate:
-            _invalidate_reader()
+            # 只有缓存中的 Reader 与新配置（设备/库参数）不匹配时才销毁；
+            # 若缓存已经就是这套配置（例如手动“加载OCR模型”加载的，或另一个
+            # 引擎实例按同样配置加载的），直接沿用，避免重复加载模型。
+            if not is_reader_ready(self._device, rapidocr_params=self._rapidocr_params):
+                _invalidate_reader()
 
     @staticmethod
     def _normalize_language(lang):
