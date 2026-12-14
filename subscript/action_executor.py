@@ -65,14 +65,19 @@ def auto_click(window, x, y, times=1, interval=0.5, click_mode="sendmessage"):
             time.sleep(interval)
 
 
-def execute_action(window, action_type, params, stop_flag=False, click_mode="sendmessage", action_config=None):
+def execute_action(window, action_type, params, stop_flag=False, click_mode="sendmessage", action_config=None,
+                   stop_event=None):
     """执行具体动作
 
     :param action_config: 预读取的配置字典，包含 adb_device_serial, adb_usage_mode 等
+    :param stop_event: 本次运行专属的停止事件（threading.Event），优先于全局 stop_flag
     """
     app = get_app()
 
-    if app and app.stop_flag:
+    def _stop_requested():
+        return bool(app and app.stop_flag) or (stop_event is not None and stop_event.is_set())
+
+    if _stop_requested():
         return "已触发停止指令，终止动作执行", True
 
     if action_type == "click":
@@ -91,7 +96,7 @@ def execute_action(window, action_type, params, stop_flag=False, click_mode="sen
             elapsed = 0.0
             app.log(f"【Sleep开始】预期等待{t}秒 | 开始时间: {datetime.datetime.now()}")
             while elapsed < t:
-                if app and app.stop_flag:
+                if _stop_requested():
                     app.log(f"【Sleep中断】预期{t}秒，实际等待{elapsed:.2f}秒")
                     return ("等待被中断（用户停止）", True, True)
                 sleep_chunk = min(0.1, t - elapsed)

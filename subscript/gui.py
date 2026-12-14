@@ -2,6 +2,7 @@ import os
 import time
 import configparser
 import threading
+import queue
 import datetime
 import webbrowser
 import tkinter as tk
@@ -38,7 +39,7 @@ from screenshot_capture import (
     get_adb_executable_path,
     validate_adb_environment,
 )
-from task_worker import worker, worker_ocr
+from task_worker import worker, worker_ocr, RunToken
 from dpi_scaling import (
     get_dpi_scale,
     scale_pixels,
@@ -133,7 +134,11 @@ class AutoClickGUI:
 
         self.stop_event = threading.Event()
         self.worker_generation = 0
+        # 兼容保留：工作线程的停止已改为使用每次运行独立的 RunToken
         self.stop_flag = False
+        self._ui_queue = queue.Queue()
+        self._log_queue = queue.Queue()
+        self._active_token = None
 
         self.ocr_engine = OCREngine()
         self.ocr_engine.configure(
@@ -144,6 +149,7 @@ class AutoClickGUI:
         )
         self.ocr_task_dir = os.path.join(BASE_DIR, "task_ocr")
         self._ocr_test_instance = None
+        self._ocr_model_loading = False
         self._img_match_test_instance = None
 
         self.hotkey_keys = {Key.f9, Key.f10}
@@ -157,6 +163,7 @@ class AutoClickGUI:
         self._load_schedule_config()
         self._load_window_combobox()
         self._load_default_window_from_config()
+        self.root.after(50, self._drain_ui_queue)
 
     def _px(self, value):
         """按当前 DPI 缩放因子换算固定像素尺寸（支持单个值或元组）"""
@@ -207,12 +214,8 @@ class AutoClickGUI:
     def _on_window_close(self):
         if self.key_listener and self.key_listener.is_alive():
             self.key_listener.stop()
-        self.stop_flag = True
         self.worker_generation += 1
-        if self.thread and self.thread.is_alive():
-            self.thread.join(timeout=3.0)
-        if self.ocr_thread and self.ocr_thread.is_alive():
-            self.ocr_thread.join(timeout=3.0)
+        self._wait_workers_stopped(3.0)
         try:
             cleanup_ocr_reader()
         except Exception:
@@ -932,9 +935,13 @@ class AutoClickGUI:
                                        command=self._ocr_test)
         self.ocr_test_btn.grid(row=0, column=2, padx=(20, 2), pady=3, sticky="w")
 
+        self.ocr_load_btn = ttk.Button(ocr_pre_frame, text="加载OCR模型",
+                                       command=self._load_ocr_model)
+        self.ocr_load_btn.grid(row=0, column=3, padx=2, pady=3, sticky="w")
+
         self.ocr_unload_btn = ttk.Button(ocr_pre_frame, text="卸载OCR模型",
                                          command=self._unload_ocr_model)
-        self.ocr_unload_btn.grid(row=0, column=3, padx=2, pady=3, sticky="w")
+        self.ocr_unload_btn.grid(row=0, column=4, padx=2, pady=3, sticky="w")
 
         _refresh_ocr_tasks()
 
@@ -1855,6 +1862,41 @@ class AutoClickGUI:
         )
         self._ocr_test_instance.start()
 
+    def _load_ocr_model(self):
+        """手动加载 OCR 模型（后台线程加载，避免阻塞界面）"""
+        if self.ocr_engine.is_ready():
+            self.log("ℹ️ OCR 模型已加载")
+            return
+        if self._ocr_model_loading:
+            self.log("⏳ OCR 模型正在加载中，请稍候...")
+            return
+
+        self._ocr_model_loading = True
+        self.ocr_load_btn.config(state=tk.DISABLED)
+        self.log("⏳ 正在加载 OCR 模型（首次较慢），请稍候...")
+
+        def _load():
+            error = None
+            try:
+                self.ocr_engine.ensure_ready()
+            except Exception as e:
+                error = e
+
+            def _done():
+                self._ocr_model_loading = False
+                try:
+                    self.ocr_load_btn.config(state=tk.NORMAL)
+                except Exception:
+                    pass
+                if error is None:
+                    self.log("✅ OCR 模型已加载")
+                else:
+                    self.log(f"⚠️ OCR 模型加载失败：{error}")
+
+            self.call_in_main(_done)
+
+        threading.Thread(target=_load, name="ocr-model-load-btn", daemon=True).start()
+
     def _unload_ocr_model(self):
         """卸载 OCR 模型（若正在 OCR 测试则先取消测试）"""
         if self._ocr_test_instance is not None:
@@ -1886,7 +1928,6 @@ class AutoClickGUI:
             self.log("OCR 测试出错")
             return
 
-        self.log(f"  共识别到 {result['text_count']} 条文字：")
         for r in result["texts"]:
             self.log(
                 f"    [{r['confidence']}%] {r['text']}  "
@@ -1896,7 +1937,18 @@ class AutoClickGUI:
         if not result["texts"]:
             self.log("  未识别到任何文字")
 
-        self.log(f"✅ OCR 测试结束  |  耗时: {result['duration_ms']} ms")
+        timing = result.get("timing") or {}
+        if timing:
+            self.log(
+                f"  ⏱ 耗时分解: 截图={timing['capture_ms']:.1f}ms | "
+                f"预处理={timing['preprocess_ms']:.1f}ms | 模型加载={timing['load_ms']:.1f}ms | "
+                f"推理={timing['infer_ms']:.1f}ms | 结果整理={timing['parse_ms']:.1f}ms | "
+                f"总计={result['duration_ms']}ms"
+            )
+            if timing.get("rapidocr_elapse"):
+                self.log(f"  ⏱ RapidOCR 内部耗时: {timing['rapidocr_elapse']}")
+
+        self.log(f"✅ OCR 测试结束  |  共识别到 {result['text_count']} 条文字  |  耗时: {result['duration_ms']} ms")
 
     def _start_match_test(self):
         """启动模板匹配基准测试"""
@@ -1962,7 +2014,7 @@ class AutoClickGUI:
 
     def _log_threadsafe(self, msg):
         """线程安全的日志输出"""
-        self.root.after(0, lambda: self.log(msg))
+        self.call_in_main(lambda: self.log(msg))
 
     def _open_file(self, path):
         try:
@@ -1976,34 +2028,61 @@ class AutoClickGUI:
         except Exception as e:
             messagebox.showerror("错误", f"无法打开文件：{str(e)}")
 
+    def _wait_workers_stopped(self, join_timeout=5.0):
+        """向当前运行令牌发出停止请求并等待工作线程退出；返回是否已全部退出。"""
+        for thread in (self.thread, self.ocr_thread):
+            token = getattr(thread, "run_token", None) if thread else None
+            if token is not None:
+                token.request_stop()
+        if self._active_token is not None:
+            self._active_token.request_stop()
+        for thread in (self.thread, self.ocr_thread):
+            if thread and thread.is_alive():
+                thread.join(timeout=join_timeout)
+        return not any(thread and thread.is_alive() for thread in (self.thread, self.ocr_thread))
+
+    def _poll_worker_shutdown(self):
+        """停止超时后轮询，线程真正退出后再恢复启动按钮。"""
+        if any(thread and thread.is_alive() for thread in (self.thread, self.ocr_thread)):
+            self.root.after(100, self._poll_worker_shutdown)
+            return
+        self.start_btn.config(state=tk.NORMAL)
+        self.stop_btn.config(state=tk.DISABLED)
+
+    def _write_main_config_atomic(self, config):
+        """原子写入主配置，避免工作线程读到写了一半的文件。"""
+        tmp_path = MAIN_CONFIG_PATH + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            config.write(f)
+        os.replace(tmp_path, MAIN_CONFIG_PATH)
+
     def _start(self):
         if self.task_mode == "ocr":
             self._start_ocr()
             return
 
-        if self.thread and self.thread.is_alive():
-            self.stop_flag = True
-            self.worker_generation += 1
+        if any(thread and thread.is_alive() for thread in (self.thread, self.ocr_thread)):
             self.log("⏳ 等待旧线程停止...")
-
             start_wait = time.time()
-            self.thread.join(timeout=5.0)
+            stopped = self._wait_workers_stopped(5.0)
             wait_time = time.time() - start_wait
+            if not stopped:
+                self.log(f"⚠️ 旧线程仍在收尾（等待{wait_time:.2f}秒），本次未启动，请稍后重试")
+                self.start_btn.config(state=tk.NORMAL)
+                self.stop_btn.config(state=tk.DISABLED)
+                return
+            self.log(f"✅ 旧线程已停止（耗时{wait_time:.2f}秒）")
 
-            if self.thread.is_alive():
-                self.log(f"⚠️ 旧线程停止超时（等待{wait_time:.2f}秒），但世代号已递增，旧 worker 将在下次检测时自行退出")
-            else:
-                self.log(f"✅ 旧线程已停止（耗时{wait_time:.2f}秒）")
-
+        self.worker_generation += 1
         main_config = configparser.ConfigParser()
         main_config.read(MAIN_CONFIG_PATH, encoding="utf-8")
         main_config["TemplateMatchConfig"]["current_task_group"] = self.task_var.get()
-        with open(MAIN_CONFIG_PATH, "w", encoding="utf-8") as f:
-            main_config.write(f)
+        self._write_main_config_atomic(main_config)
 
-        self.stop_flag = False
-
-        self.thread = threading.Thread(target=worker, args=(self,), daemon=True)
+        token = RunToken(self.worker_generation)
+        self._active_token = token
+        self.thread = threading.Thread(target=worker, args=(self, token), daemon=True)
+        self.thread.run_token = token
         self.thread.start()
 
         self.start_btn.config(state=tk.DISABLED)
@@ -2011,29 +2090,28 @@ class AutoClickGUI:
         self.log("🚀 程序已启动！")
 
     def _start_ocr(self):
-        if self.ocr_thread and self.ocr_thread.is_alive():
-            self.stop_flag = True
-            self.worker_generation += 1
+        if any(thread and thread.is_alive() for thread in (self.thread, self.ocr_thread)):
             self.log("⏳ 等待旧OCR线程停止...")
-
             start_wait = time.time()
-            self.ocr_thread.join(timeout=5.0)
+            stopped = self._wait_workers_stopped(5.0)
             wait_time = time.time() - start_wait
+            if not stopped:
+                self.log(f"⚠️ 旧OCR线程仍在收尾（等待{wait_time:.2f}秒），本次未启动，请稍后重试")
+                self.start_btn.config(state=tk.NORMAL)
+                self.stop_btn.config(state=tk.DISABLED)
+                return
+            self.log(f"✅ 旧OCR线程已停止（耗时{wait_time:.2f}秒）")
 
-            if self.ocr_thread.is_alive():
-                self.log(f"⚠️ 旧OCR线程停止超时（等待{wait_time:.2f}秒），但世代号已递增，旧 worker_ocr 将在下次检测时自行退出")
-            else:
-                self.log(f"✅ 旧OCR线程已停止（耗时{wait_time:.2f}秒）")
-
+        self.worker_generation += 1
         main_config = configparser.ConfigParser()
         main_config.read(MAIN_CONFIG_PATH, encoding="utf-8")
         main_config["OCRConfig"]["current_ocr_task"] = self.ocr_task_var.get()
-        with open(MAIN_CONFIG_PATH, "w", encoding="utf-8") as f:
-            main_config.write(f)
+        self._write_main_config_atomic(main_config)
 
-        self.stop_flag = False
-
-        self.ocr_thread = threading.Thread(target=worker_ocr, args=(self,), daemon=True)
+        token = RunToken(self.worker_generation)
+        self._active_token = token
+        self.ocr_thread = threading.Thread(target=worker_ocr, args=(self, token), daemon=True)
+        self.ocr_thread.run_token = token
         self.ocr_thread.start()
 
         self.start_btn.config(state=tk.DISABLED)
@@ -2041,25 +2119,24 @@ class AutoClickGUI:
         self.log("🚀 OCR任务已启动！")
 
     def _stop_ocr(self):
-        self.stop_flag = True
         self.worker_generation += 1
-        if self.ocr_thread and self.ocr_thread.is_alive():
-            self.ocr_thread.join(timeout=3.0)
+        stopped = self._wait_workers_stopped(1.0)
+        if not stopped:
+            self.start_btn.config(state=tk.DISABLED)
+            self.root.after(100, self._poll_worker_shutdown)
         self.log("🛑 OCR任务已手动停止")
 
     def _stop(self, is_manual=True):
         if self._ocr_test_instance is not None:
             self._ocr_test_instance.cancel()
             self._ocr_test_instance = None
-        self.stop_flag = True
         self.worker_generation += 1
-        if self.thread and self.thread.is_alive():
-            self.thread.join(timeout=3.0)
-        if self.ocr_thread and self.ocr_thread.is_alive():
-            self.ocr_thread.join(timeout=3.0)
-        self.start_btn.config(state=tk.NORMAL)
+        stopped = self._wait_workers_stopped(1.0)
+        self.start_btn.config(state=tk.NORMAL if stopped else tk.DISABLED)
         self.stop_btn.config(state=tk.DISABLED)
         self.ocr_test_btn.config(state=tk.NORMAL)
+        if not stopped:
+            self.root.after(100, self._poll_worker_shutdown)
         if is_manual:
             self.log("🛑 用户手动停止任务")
         else:
@@ -2139,7 +2216,46 @@ class AutoClickGUI:
 
     _MAX_LOG_LINES = 5000
 
+    def call_in_main(self, func):
+        """线程安全地把回调交给 Tk 主线程执行。"""
+        if threading.current_thread() is threading.main_thread():
+            func()
+        else:
+            self._ui_queue.put(func)
+
+    def _drain_ui_queue(self):
+        """在主线程定时消费日志队列与 UI 回调队列。"""
+        try:
+            while True:
+                try:
+                    msg = self._log_queue.get_nowait()
+                except queue.Empty:
+                    break
+                self._append_log(msg)
+            while True:
+                try:
+                    func = self._ui_queue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    func()
+                except Exception:
+                    pass
+        finally:
+            try:
+                if self.root.winfo_exists():
+                    self.root.after(50, self._drain_ui_queue)
+            except Exception:
+                pass
+
     def log(self, msg):
+        """线程安全日志：非主线程调用时入队，由主线程刷新。"""
+        if threading.current_thread() is threading.main_thread():
+            self._append_log(msg)
+        else:
+            self._log_queue.put(msg)
+
+    def _append_log(self, msg):
         ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self.log_text.config(state=tk.NORMAL)
 

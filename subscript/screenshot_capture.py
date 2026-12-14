@@ -1,6 +1,7 @@
 import os
 import subprocess
 import ctypes
+import threading
 from ctypes import wintypes
 import numpy as np
 import cv2
@@ -126,7 +127,8 @@ def capture_adb_screenshot(device_serial=""):
     if device_serial.strip():
         adb_cmd_prefix += f' -s {device_serial.strip()}'
 
-    temp_png = os.path.join(BASE_DIR, "adb_screenshot_temp.png")
+    # 文件名带上进程号/线程号，避免并发运行的两个 worker 互相覆盖临时文件
+    temp_png = os.path.join(BASE_DIR, f"adb_screenshot_temp_{os.getpid()}_{threading.get_ident()}.png")
     if os.path.exists(temp_png):
         os.remove(temp_png)
 

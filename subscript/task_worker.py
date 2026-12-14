@@ -4,6 +4,7 @@ import datetime
 import configparser
 import json
 import gc
+import threading
 import cv2
 import win32gui
 from project_paths import TASKS_DIR, REFS_DIR, TASK_OCR_DIR, MAIN_CONFIG_PATH
@@ -14,19 +15,33 @@ from action_executor import execute_action, send_windows_notification
 from config_manager import init_task_config, init_ocr_task_config
 from ocr_engine import OCREngine
 
-# 工作线程使用的全局任务索引
-current_task_index = 0
-
 # 主配置缓存有效期（秒）
 _CONFIG_CACHE_TTL = 2.0
+
+
+class RunToken:
+    """一次运行的独立停止令牌：每次启动新建，避免新旧线程共用同一个停止标志。"""
+
+    def __init__(self, generation=0):
+        self.generation = generation
+        self.stop_event = threading.Event()
+
+    def is_stopped(self):
+        return self.stop_event.is_set()
+
+    def request_stop(self):
+        self.stop_event.set()
 
 
 class _WorkerState:
     """工作线程的循环状态（模板匹配 / OCR 两个 worker 共用）。"""
 
-    def __init__(self):
-        global current_task_index
-        current_task_index = 0
+    def __init__(self, token=None):
+        if token is None:
+            token = RunToken()
+        self.token = token
+        self.stop_event = token.stop_event
+        self.current_task_index = 0
         self.stop_execution = False
         self.consecutive_error_count = 0
         self.scheduled_once_triggered = False
@@ -96,7 +111,6 @@ def _read_common_config(main_config, task_section, task_group_key):
 
 def _wait_for_schedule(app, state, freq, start_time_str, enable_schedule, schedule_mode):
     """定时等待 / 触发。返回 (need_wait, is_normal_execution, error_msg)。"""
-    global current_task_index
     now = datetime.datetime.now()
     need_wait = False
 
@@ -120,12 +134,13 @@ def _wait_for_schedule(app, state, freq, start_time_str, enable_schedule, schedu
         if now < target_time:
             wait_sec = (target_time - now).total_seconds()
             app.log(f"【定时等待】{schedule_mode}模式，距离{start_time_str}还有 {wait_sec:.1f} 秒")
-            time.sleep(min(wait_sec, freq))
+            state.stop_event.wait(timeout=min(wait_sec, freq))
             need_wait = True
         else:
             app.log(f"【定时触发】仅一次模式已触发（{start_time_str}）")
             state.scheduled_once_triggered = True
-            current_task_index = 0
+            state.current_task_index = 0
+            state.stop_source = ""
         return need_wait, True, ""
 
     # —— 始终模式：固定时刻触发；本轮未完成不打断，完成后等下一个固定点 ——
@@ -141,23 +156,27 @@ def _wait_for_schedule(app, state, freq, start_time_str, enable_schedule, schedu
     if now < target_time:
         wait_sec = (target_time - now).total_seconds()
         app.log(f"【定时等待】{schedule_mode}模式，距离{start_time_str}还有 {wait_sec:.1f} 秒")
-        time.sleep(min(wait_sec, freq))
+        state.stop_event.wait(timeout=min(wait_sec, freq))
         need_wait = True
     else:
         state.schedule_armed = True
         state.schedule_done_date = today_str
-        current_task_index = 0
+        state.current_task_index = 0
+        state.stop_source = ""
         app.log(f"【定时触发】始终模式已触发（{start_time_str}）")
 
     return need_wait, True, ""
 
 
-def _mark_schedule_round_complete(app, state):
-    """始终模式：本轮任务组全部完成，解除激活并等待下一个固定触发点。"""
+def _mark_schedule_round_complete(app, state, ended_by_stop=False):
+    """始终模式：本轮任务组结束，解除激活并等待下一个固定触发点。"""
     if not state.schedule_armed:
         return
     state.schedule_armed = False
-    app.log("【定时完成】本轮任务已全部完成，等待下次触发")
+    if ended_by_stop:
+        app.log("【定时完成】本轮任务已由 stop 指令结束，等待下次触发")
+    else:
+        app.log("【定时完成】本轮任务已全部完成，等待下次触发")
 
 
 def _resolve_target_window(app, state, target_window_title):
@@ -232,10 +251,22 @@ def _capture_task_screenshot(app, state, target_window, screenshot_mode, adb_dev
     return screenshot, screenshot_gray, True
 
 
-def _run_actions(app, target_window, task_name, actions, task_list, click_mode, action_config, stop_source):
-    """执行一个分支的动作列表。返回 (stop_execution, jump_triggered, stop_source)。"""
-    global current_task_index
+def _call_in_main(app, func):
+    """把需要操作 Tk 的回调交给 GUI 主线程执行（避免工作线程直接调用 Tk）。"""
+    post = getattr(app, "call_in_main", None)
+    if callable(post):
+        post(func)
+    else:
+        app.root.after(0, func)
 
+
+def _run_actions(app, state, target_window, task_name, actions, task_list, click_mode, action_config, stop_source,
+                 round_end_only=False):
+    """执行一个分支的动作列表。返回 (stop_execution, jump_triggered, stop_source)。
+
+    round_end_only：定时“始终”模式下为 True，此时 stop 指令只结束本轮任务组，
+    不终止工作线程（由外层定时逻辑解除激活、等待下一个触发点）。
+    """
     stop_execution = False
     jump_triggered = False
 
@@ -246,12 +277,14 @@ def _run_actions(app, target_window, task_name, actions, task_list, click_mode, 
         action_type = action["type"]
         params = action["params"]
 
-        if app.stop_flag:
+        if state.stop_event.is_set():
             stop_execution = True
             app.log("  - 检测到停止指令，终止当前动作执行")
             break
 
-        result = execute_action(target_window, action_type, params, stop_flag=app.stop_flag, click_mode=click_mode, action_config=action_config)
+        result = execute_action(target_window, action_type, params, stop_flag=state.stop_event.is_set(),
+                                click_mode=click_mode, action_config=action_config,
+                                stop_event=state.stop_event)
 
         if isinstance(result, tuple):
             log_msg = result[0]
@@ -262,15 +295,17 @@ def _run_actions(app, target_window, task_name, actions, task_list, click_mode, 
         if isinstance(result, tuple):
             if len(result) >= 2 and result[1]:
                 stop_execution = True
-                if len(result) >= 3 and result[2] == "stop_action":
+                is_stop_action = len(result) >= 3 and result[2] == "stop_action"
+                if is_stop_action:
                     stop_source = "stop_action"
-                app.root.after(0, lambda: app._stop(is_manual=False))
-                app.stop_flag = True
+                if not (is_stop_action and round_end_only):
+                    state.stop_event.set()
+                    _call_in_main(app, lambda: app._stop(is_manual=False))
                 break
 
             if len(result) == 3 and not result[1]:
-                current_task_index = result[2]
-                current_task_index = max(0, min(current_task_index, len(task_list) - 1))
+                state.current_task_index = result[2]
+                state.current_task_index = max(0, min(state.current_task_index, len(task_list) - 1))
                 jump_triggered = True
                 break
 
@@ -295,8 +330,8 @@ def _stop_after_consecutive_errors(app, state, max_consecutive_errors, stopped_t
     final_msg = f"连续执行错误达到{max_consecutive_errors}次，{stopped_text}"
     app.log(final_msg)
     send_windows_notification("自动点击工具 - 任务停止", final_msg)
-    app.stop_flag = True
-    app.root.after(0, lambda: app._stop(is_manual=False))
+    state.stop_event.set()
+    _call_in_main(app, lambda: app._stop(is_manual=False))
     return True
 
 
@@ -309,21 +344,20 @@ def _handle_unexpected_error(app, state, error_msg, max_consecutive_errors):
         final_msg = f"连续执行错误达到{max_consecutive_errors}次，任务已停止"
         app.log(final_msg)
         send_windows_notification("自动点击工具 - 任务停止", final_msg)
-        app.stop_flag = True
-        app.root.after(0, app._stop)
+        state.stop_event.set()
+        _call_in_main(app, app._stop)
         return True
 
     return False
 
 
-def worker(app):
-    global current_task_index
-    state = _WorkerState()
+def worker(app, token=None):
+    state = _WorkerState(token)
     worker_gen = app.worker_generation
     screenshot = None
     screenshot_gray = None
 
-    while not app.stop_flag:
+    while not state.stop_event.is_set():
         if worker_gen != app.worker_generation:
             app.log("🔁 检测到新工作线程启动，旧线程自动退出")
             break
@@ -336,6 +370,9 @@ def worker(app):
             cfg = _read_common_config(main_config, "TemplateMatchConfig", "current_task_group")
             freq = cfg["freq"]
             max_consecutive_errors = cfg["max_consecutive_errors"]
+
+            # 定时“始终”模式下，任务里的 stop 指令只结束本轮任务组，不终止工作线程
+            round_end_only = cfg["enable_schedule"] and cfg["schedule_mode"] == "always"
 
             try:
                 match_step = float(main_config["TemplateMatchConfig"].get("template_match_step", "0.05"))
@@ -371,8 +408,9 @@ def worker(app):
                         task_error = False
                         state.stop_execution = False
 
-                        while current_task_index < len(task_list) and not state.stop_execution:
-                            task_name = task_list[current_task_index]
+                        while (state.current_task_index < len(task_list)
+                               and not state.stop_execution and not state.stop_event.is_set()):
+                            task_name = task_list[state.current_task_index]
 
                             screenshot, screenshot_gray, captured = _capture_task_screenshot(
                                 app, state, target_window,
@@ -385,7 +423,7 @@ def worker(app):
                                 task_error = True
                                 break
 
-                            if app.stop_flag:
+                            if state.stop_event.is_set():
                                 state.stop_execution = True
                                 break
 
@@ -531,14 +569,15 @@ def worker(app):
                                 actions = matched_branch.get("actions", [])
 
                                 state.stop_execution, jump_triggered, state.stop_source = _run_actions(
-                                    app, target_window, task_name, actions, task_list,
+                                    app, state, target_window, task_name, actions, task_list,
                                     cfg["click_mode"], cfg["action_config"], state.stop_source,
+                                    round_end_only=round_end_only,
                                 )
 
                                 state.task_continuous_match.clear()
 
                                 if not jump_triggered and not state.stop_execution:
-                                    current_task_index += 1
+                                    state.current_task_index += 1
 
                             except Exception as e:
                                 task_error = True
@@ -551,8 +590,15 @@ def worker(app):
                             _log_execution_error(app, state, error_msg, max_consecutive_errors)
 
                         if (not task_error and not state.stop_execution
-                                and current_task_index >= len(task_list)):
+                                and state.current_task_index >= len(task_list)):
                             _mark_schedule_round_complete(app, state)
+                        elif (not task_error and state.stop_execution
+                                and state.stop_source == "stop_action"
+                                and round_end_only):
+                            # 定时“始终”模式：stop 指令结束本轮，继续等待下一个触发点
+                            _mark_schedule_round_complete(app, state, ended_by_stop=True)
+                            state.stop_execution = False
+                            state.stop_source = ""
                     except Exception as e:
                         is_normal_execution = False
                         error_msg = f"窗口操作失败：{str(e)}"
@@ -564,7 +610,7 @@ def worker(app):
                 break
 
             if not need_wait:
-                app.stop_event.wait(timeout=freq)
+                state.stop_event.wait(timeout=freq)
 
         except Exception as e:
             if _handle_unexpected_error(app, state, str(e), max_consecutive_errors):
@@ -572,7 +618,7 @@ def worker(app):
 
             if state.stop_source == "stop_action":
                 app.log("🛑 【指令停止】由stop动作指令触发，程序已停止")
-            elif app.stop_flag and state.stop_source == "":
+            elif state.stop_event.is_set() and state.stop_source == "":
                 app.log("🛑 【手动停止】用户手动触发，程序已停止")
             else:
                 app.log("🛑 程序已停止")
@@ -600,9 +646,8 @@ def _bbox_in_region(bbox, rx, ry, rw, rh):
     return bbox_area > 0 and overlap_area >= bbox_area * 0.5
 
 
-def worker_ocr(app):
-    global current_task_index
-    state = _WorkerState()
+def worker_ocr(app, token=None):
+    state = _WorkerState(token)
     worker_gen = app.worker_generation
     screenshot = None
 
@@ -614,7 +659,7 @@ def worker_ocr(app):
         rapidocr_params=app.ocr_rapidocr_params,
     )
 
-    while not app.stop_flag:
+    while not state.stop_event.is_set():
         if worker_gen != app.worker_generation:
             app.log("🔁 检测到新工作线程启动，旧OCR线程自动退出")
             break
@@ -627,6 +672,9 @@ def worker_ocr(app):
             cfg = _read_common_config(main_config, "OCRConfig", "current_ocr_task")
             freq = cfg["freq"]
             max_consecutive_errors = cfg["max_consecutive_errors"]
+
+            # 定时“始终”模式下，任务里的 stop 指令只结束本轮任务组，不终止工作线程
+            round_end_only = cfg["enable_schedule"] and cfg["schedule_mode"] == "always"
 
             need_wait, is_normal_execution, error_msg = _wait_for_schedule(
                 app, state, freq, cfg["start_time_str"], cfg["enable_schedule"], cfg["schedule_mode"],
@@ -650,8 +698,9 @@ def worker_ocr(app):
                         task_error = False
                         state.stop_execution = False
 
-                        while current_task_index < len(task_list) and not state.stop_execution:
-                            task_name = task_list[current_task_index]
+                        while (state.current_task_index < len(task_list)
+                               and not state.stop_execution and not state.stop_event.is_set()):
+                            task_name = task_list[state.current_task_index]
 
                             screenshot, _, captured = _capture_task_screenshot(
                                 app, state, target_window,
@@ -664,7 +713,7 @@ def worker_ocr(app):
                                 task_error = True
                                 break
 
-                            if app.stop_flag:
+                            if state.stop_event.is_set():
                                 state.stop_execution = True
                                 break
 
@@ -705,8 +754,19 @@ def worker_ocr(app):
                                 if not ignore_occlusion:
                                     if not ocr_engine.is_ready():
                                         app.log("⏳ 正在加载 OCR 模型（首次较慢），请稍候...")
+                                    # 模型在后台线程加载，等待期间可被停止令牌打断；
+                                    # 若等待/识别期间收到停止请求，本轮直接结束，不再做匹配/动作
+                                    if not ocr_engine.ensure_ready(stop_event=state.stop_event):
+                                        state.stop_execution = True
+                                        break
+                                    if state.stop_event.is_set():
+                                        state.stop_execution = True
+                                        break
                                     processed_full = ocr_engine._preprocess_image(screenshot)
                                     ocr_full_results = ocr_engine.recognize_preprocessed(processed_full)
+                                    if state.stop_event.is_set():
+                                        state.stop_execution = True
+                                        break
 
                                 for target_idx, target in enumerate(targets):
                                     if ignore_occlusion:
@@ -827,14 +887,15 @@ def worker_ocr(app):
                                 actions = matched_target.get("actions", [])
 
                                 state.stop_execution, jump_triggered, state.stop_source = _run_actions(
-                                    app, target_window, task_name, actions, task_list,
+                                    app, state, target_window, task_name, actions, task_list,
                                     cfg["click_mode"], cfg["action_config"], state.stop_source,
+                                    round_end_only=round_end_only,
                                 )
 
                                 state.task_continuous_match.clear()
 
                                 if not jump_triggered and not state.stop_execution:
-                                    current_task_index += 1
+                                    state.current_task_index += 1
 
                             except Exception as e:
                                 task_error = True
@@ -847,8 +908,15 @@ def worker_ocr(app):
                             _log_execution_error(app, state, error_msg, max_consecutive_errors)
 
                         if (not task_error and not state.stop_execution
-                                and current_task_index >= len(task_list)):
+                                and state.current_task_index >= len(task_list)):
                             _mark_schedule_round_complete(app, state)
+                        elif (not task_error and state.stop_execution
+                                and state.stop_source == "stop_action"
+                                and round_end_only):
+                            # 定时“始终”模式：stop 指令结束本轮，继续等待下一个触发点
+                            _mark_schedule_round_complete(app, state, ended_by_stop=True)
+                            state.stop_execution = False
+                            state.stop_source = ""
                     except Exception as e:
                         is_normal_execution = False
                         error_msg = f"窗口操作失败：{str(e)}"
@@ -860,7 +928,7 @@ def worker_ocr(app):
                 break
 
             if not need_wait:
-                app.stop_event.wait(timeout=freq)
+                state.stop_event.wait(timeout=freq)
 
         except Exception as e:
             if _handle_unexpected_error(app, state, str(e), max_consecutive_errors):
@@ -868,7 +936,7 @@ def worker_ocr(app):
 
     if state.stop_source == "stop_action":
         app.log("🛑 【指令停止】由stop动作指令触发，OCR程序已停止")
-    elif app.stop_flag and state.stop_source == "":
+    elif state.stop_event.is_set() and state.stop_source == "":
         app.log("🛑 【手动停止】用户手动触发，OCR程序已停止")
     else:
         app.log("🛑 OCR程序已停止")

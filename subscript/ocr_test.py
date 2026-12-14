@@ -198,7 +198,7 @@ class OCRTest:
             )
 
             # ---- 预处理 & OCR ----
-            from ocr_engine import _get_reader, is_reader_ready, preprocess_image
+            from ocr_engine import _get_reader, is_reader_ready, preprocess_image, ensure_reader_loaded
             t_preprocess = time.perf_counter()
             processed = preprocess_image(
                 screenshot,
@@ -210,10 +210,14 @@ class OCRTest:
 
             if not is_reader_ready(self._device, rapidocr_params=self._rapidocr_params):
                 self._emit_progress("  正在加载模型（首次较慢），请稍候 ...")
-            self._emit_progress("  OCR 识别中 ...")
             t_load = time.perf_counter()
+            if not ensure_reader_loaded(self._device, rapidocr_params=self._rapidocr_params,
+                                        stop_event=self._cancel_event):
+                self._finish(self.STATUS_CANCELLED, None)
+                return
             reader = _get_reader(self._device, rapidocr_params=self._rapidocr_params)
             load_ms = (time.perf_counter() - t_load) * 1000
+            self._emit_progress("  OCR 识别中 ...")
 
             t_infer = time.perf_counter()
             ocr_result, _elapse = reader(processed)
@@ -246,20 +250,19 @@ class OCRTest:
 
             duration_ms = round((time.perf_counter() - start_time) * 1000)
 
-            # ---- 耗时分解 ----
-            self._emit_progress(
-                f"  ⏱ 耗时分解: 截图={capture_ms:.1f}ms | "
-                f"预处理={preprocess_ms:.1f}ms | 模型加载={load_ms:.1f}ms | "
-                f"推理={infer_ms:.1f}ms | 结果整理={parse_ms:.1f}ms | 总计={duration_ms}ms"
-            )
-            elapse_str = _format_elapse(_elapse)
-            if elapse_str:
-                self._emit_progress(f"  ⏱ RapidOCR 内部耗时: {elapse_str}")
-
+            # ---- 耗时分解（随结果返回，由回调在最后统一输出） ----
             result = {
                 "duration_ms": duration_ms,
                 "texts": texts,
                 "text_count": len(texts),
+                "timing": {
+                    "capture_ms": capture_ms,
+                    "preprocess_ms": preprocess_ms,
+                    "load_ms": load_ms,
+                    "infer_ms": infer_ms,
+                    "parse_ms": parse_ms,
+                    "rapidocr_elapse": _format_elapse(_elapse),
+                },
             }
             self._finish(self.STATUS_DONE, result)
 

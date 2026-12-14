@@ -25,6 +25,7 @@ _ocr_reader_device = None   # 当前实例对应的设备字符串
 _ocr_reader_providers = None  # 实际使用的 ONNX providers
 _ocr_reader_params = None   # 当前实例对应的 RapidOCR 库参数（dict）
 _reader_lock = threading.Lock()  # 保护 _ocr_reader 的创建/销毁
+_invalidate_pending = False  # 加载期间收到卸载请求时，加载完成后不缓存该 Reader
 
 
 # RapidOCR 库默认参数（与 rapidocr_onnxruntime/config.yaml 保持一致）
@@ -62,6 +63,21 @@ def _release_onnx_gpu_memory():
             gc.collect()
     except Exception:
         pass
+
+
+def _discard_if_invalidate_pending():
+    """在持锁状态下检查：若模型加载期间收到过卸载请求，则不缓存刚创建的 Reader。"""
+    global _ocr_reader, _ocr_reader_device, _ocr_reader_providers, _ocr_reader_params, _invalidate_pending
+    if not _invalidate_pending:
+        return
+    _invalidate_pending = False
+    del _ocr_reader
+    _ocr_reader = None
+    _ocr_reader_device = None
+    _ocr_reader_providers = None
+    _ocr_reader_params = None
+    gc.collect()
+    _release_onnx_gpu_memory()
 
 
 def _get_reader(device="cpu", rapidocr_params=None):
@@ -137,13 +153,15 @@ def _get_reader(device="cpu", rapidocr_params=None):
 
                 OrtInferSession._get_ep_list = _patched_get_ep_list
                 try:
-                    _ocr_reader = RapidOCR(**base_kwargs)
+                    reader = RapidOCR(**base_kwargs)
                 finally:
                     OrtInferSession._get_ep_list = _original_get_ep_list
-                _ocr_reader_providers = _read_actual_providers(_ocr_reader)
+                _ocr_reader = reader
+                _ocr_reader_providers = _read_actual_providers(reader)
                 _ocr_reader_device = device
                 _ocr_reader_params = params
-                return _ocr_reader
+                _discard_if_invalidate_pending()
+                return reader
             else:
                 print(
                     "[RapidOCR] DirectML 不可用，请安装 onnxruntime-directml，"
@@ -151,11 +169,13 @@ def _get_reader(device="cpu", rapidocr_params=None):
                     flush=True,
                 )
 
-        _ocr_reader = RapidOCR(**base_kwargs)
-        _ocr_reader_providers = _read_actual_providers(_ocr_reader)
+        reader = RapidOCR(**base_kwargs)
+        _ocr_reader = reader
+        _ocr_reader_providers = _read_actual_providers(reader)
         _ocr_reader_device = device
         _ocr_reader_params = params
-        return _ocr_reader
+        _discard_if_invalidate_pending()
+        return reader
 
 
 def _read_actual_providers(reader):
@@ -206,9 +226,16 @@ def _invalidate_reader():
 
     注意：本函数自己获取 _reader_lock，调用方不得已持有该锁
     （_get_reader 内部的销毁逻辑因已持锁而没有复用本函数）。
+    若模型正在后台加载（锁被占用），则只打上待失效标记，
+    避免主线程被长时间阻塞，加载完成后不会缓存该 Reader。
     """
     global _ocr_reader, _ocr_reader_device, _ocr_reader_providers, _ocr_reader_params
-    with _reader_lock:
+    global _invalidate_pending
+    if not _reader_lock.acquire(timeout=0.2):
+        _invalidate_pending = True
+        return
+    try:
+        _invalidate_pending = False
         if _ocr_reader is None:
             return
         del _ocr_reader
@@ -218,6 +245,41 @@ def _invalidate_reader():
         _ocr_reader_params = None
         gc.collect()
         _release_onnx_gpu_memory()
+    finally:
+        _reader_lock.release()
+
+
+def ensure_reader_loaded(device="cpu", rapidocr_params=None, stop_event=None):
+    """确保 Reader 加载完成；模型初始化在后台线程进行，等待期间可响应 stop_event。
+
+    RapidOCR 初始化是不可中断的同步调用，所以放到后台线程执行：
+    - 加载完成返回 True；
+    - 等待期间 stop_event 被置位则立即返回 False（后台加载继续完成并缓存模型）；
+    - 加载失败则重新抛出异常。
+    """
+    if is_reader_ready(device, rapidocr_params=rapidocr_params):
+        return True
+
+    done = threading.Event()
+    error = {}
+
+    def _load():
+        try:
+            _get_reader(device, rapidocr_params=rapidocr_params)
+        except BaseException as e:
+            error["error"] = e
+        finally:
+            done.set()
+
+    threading.Thread(target=_load, name="ocr-model-loader", daemon=True).start()
+
+    while not done.wait(timeout=0.1):
+        if stop_event is not None and stop_event.is_set():
+            return False
+
+    if "error" in error:
+        raise error["error"]
+    return True
 
 
 def has_loaded_reader():
@@ -434,6 +496,10 @@ class OCREngine:
     def is_ready(self):
         """当前配置对应的 Reader 是否已加载（只查询，不触发加载）"""
         return is_reader_ready(self._device, rapidocr_params=self._rapidocr_params)
+
+    def ensure_ready(self, stop_event=None):
+        """确保当前配置对应的 Reader 已加载；等待期间可被 stop_event 取消等待。"""
+        return ensure_reader_loaded(self._device, rapidocr_params=self._rapidocr_params, stop_event=stop_event)
 
     def gpu_summary(self, force_refresh=False):
         """返回 GPU 加速状态摘要
