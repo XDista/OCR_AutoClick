@@ -547,8 +547,7 @@ class CustomNotebook(tk.Frame):
 
         if self._tabs:
             sep = tk.Frame(self.tab_row, bg=c["notebook_border"], width=1)
-            sep.pack(side=tk.LEFT, fill=tk.Y)
-            sep.pack_propagate(False)
+            sep.grid(row=0, column=idx * 2 - 1, sticky="ns")
             self._separators.append(sep)
 
         tab_btn = tk.Label(
@@ -564,10 +563,9 @@ class CustomNotebook(tk.Frame):
             cursor="hand2",
             anchor=tk.CENTER,
         )
-        tab_btn.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        tab_btn.grid(row=0, column=idx * 2, sticky="nsew")
+        self.tab_row.columnconfigure(idx * 2, weight=1, uniform="tab")
         tab_btn.bind("<Button-1>", lambda e, i=idx: self.select(i))
-
-        content_frame.place(in_=self.content, relwidth=1, relheight=1)
 
         self._tabs.append((tab_btn, content_frame))
 
@@ -591,11 +589,13 @@ class CustomNotebook(tk.Frame):
         c = self._colors
 
         if self._selected >= 0:
-            old_btn, _ = self._tabs[self._selected]
+            old_btn, old_frame = self._tabs[self._selected]
             old_btn.config(bg=c["notebook_tab_bg"])
+            old_frame.place_forget()
 
         new_btn, new_frame = self._tabs[index]
         new_btn.config(bg=c["notebook_tab_selected_bg"])
+        new_frame.place(in_=self.content, relwidth=1, relheight=1)
         new_btn.tkraise()
         new_frame.lift()
 
