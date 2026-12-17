@@ -1,9 +1,11 @@
 """
-主题管理模块 - 提供浅色/深色两种主题
+主题管理模块 - 从 theme/themes/*.json 动态加载主题
 基于 Windows vista 原生样式，完全独立于 GUI 代码
 """
 
 import os
+import json
+import logging
 import configparser
 import tkinter as tk
 from tkinter import ttk
@@ -53,77 +55,137 @@ except Exception:
 # 主题颜色定义
 # ============================================================
 
-LIGHT_COLORS = {
-    "window_bg": "#F0F0F0",
-    "frame_bg": "#F0F0F0",
-    "label_fg": "#000000",
-    "button_bg": "#E8E8E8",
-    "button_fg": "#000000",
-    "button_active_bg": "#D0D0D0",
-    "button_pressed_bg": "#C0C0C0",
-    "button_border": "#ADADAD",
-    "entry_bg": "#FFFFFF",
-    "entry_fg": "#000000",
-    "entry_border": "#8A8A8A",
-    "combobox_bg": "#FFFFFF",
-    "combobox_fg": "#000000",
-    "combobox_border": "#8A8A8A",
-    "highlight": "#0078D4",
-    "highlight_fg": "#FFFFFF",
-    "separator": "#D0D0D0",
-    "notebook_tab_bg": "#EBEBEB",
-    "notebook_tab_selected_bg": "#FFFFFF",
-    "notebook_tab_fg": "#000000",
-    "notebook_border": "#D0D0D0",
-    "scrollbar_thumb": "#C0C0C0",
-    "scrollbar_bg": "#F0F0F0",
-    "log_bg": "#FFFFFF",
-    "log_fg": "#000000",
-    "link_fg": "#0000FF",
-}
+# ============================================================
+# 主题文件加载
+# ============================================================
 
-DARK_COLORS = {
-    "window_bg": "#1E1E1E",
-    "frame_bg": "#2D2D2D",
-    "label_fg": "#FFFFFF",
-    "button_bg": "#3C3C3C",
-    "button_fg": "#FFFFFF",
-    "button_active_bg": "#4A4A4A",
-    "button_pressed_bg": "#5A5A5A",
-    "button_border": "#555555",
-    "entry_bg": "#2D2D2D",
-    "entry_fg": "#FFFFFF",
-    "entry_border": "#555555",
-    "combobox_bg": "#2D2D2D",
-    "combobox_fg": "#FFFFFF",
-    "combobox_border": "#555555",
-    "highlight": "#0078D4",
-    "highlight_fg": "#FFFFFF",
-    "separator": "#555555",
-    "notebook_tab_bg": "#333333",
-    "notebook_tab_selected_bg": "#1E1E1E",
-    "notebook_tab_fg": "#FFFFFF",
-    "notebook_border": "#555555",
-    "scrollbar_thumb": "#555555",
-    "scrollbar_bg": "#2D2D2D",
-    "log_bg": "#1E1E1E",
-    "log_fg": "#FFFFFF",
-    "link_fg": "#5CB8FF",
-}
+# 主题目录：每个 *.json 文件对应一个主题，文件名（不含扩展名）即主题 ID。
+THEME_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "themes")
+DEFAULT_THEME = "light"
+
+# 主题文件必须提供以下颜色键，缺失或为空会导致该主题文件被跳过。
+REQUIRED_COLOR_KEYS = (
+    "window_bg",
+    "frame_bg",
+    "label_fg",
+    "button_bg",
+    "button_fg",
+    "button_active_bg",
+    "button_pressed_bg",
+    "button_border",
+    "entry_bg",
+    "entry_fg",
+    "entry_border",
+    "combobox_bg",
+    "combobox_fg",
+    "combobox_border",
+    "highlight",
+    "highlight_fg",
+    "separator",
+    "notebook_tab_bg",
+    "notebook_tab_selected_bg",
+    "notebook_tab_fg",
+    "notebook_border",
+    "scrollbar_thumb",
+    "scrollbar_bg",
+    "log_bg",
+    "log_fg",
+    "link_fg",
+)
 
 FONT_NAME = "Microsoft YaHei UI"
 FONT_SIZE = 9
 FONT_TITLE_SIZE = 10
 
-THEMES = {
-    "light": {"display_name": "浅色", "theme_type": "light", "colors": LIGHT_COLORS},
-    "dark": {"display_name": "深色", "theme_type": "dark", "colors": DARK_COLORS},
-}
+THEME_LOAD_ERRORS = []
 
-DEFAULT_THEME = "light"
+logger = logging.getLogger(__name__)
+
+
+def _validate_theme_data(data):
+    """校验主题 JSON 数据，返回校验后的数据；无效时抛出 ValueError。"""
+    if not isinstance(data, dict):
+        raise ValueError("主题文件顶层必须是 JSON 对象")
+
+    display_name = data.get("display_name")
+    if not isinstance(display_name, str) or not display_name.strip():
+        raise ValueError("display_name 必须是非空字符串")
+
+    theme_type = data.get("theme_type")
+    if theme_type not in ("light", "dark"):
+        raise ValueError("theme_type 必须是 'light' 或 'dark'")
+
+    colors = data.get("colors")
+    if not isinstance(colors, dict):
+        raise ValueError("colors 必须是 JSON 对象")
+
+    missing = [key for key in REQUIRED_COLOR_KEYS if key not in colors]
+    if missing:
+        raise ValueError(f"colors 缺少键：{', '.join(missing)}")
+
+    invalid = [
+        key for key in REQUIRED_COLOR_KEYS
+        if not isinstance(colors[key], str) or not colors[key].strip()
+    ]
+    if invalid:
+        raise ValueError(f"colors 中以下键必须是非空字符串：{', '.join(invalid)}")
+
+    data["display_name"] = display_name.strip()
+    return data
+
+
+def load_themes(theme_dir=None):
+    """扫描主题目录并返回 (主题字典, 加载错误列表)。"""
+    directory = theme_dir or THEME_DIR
+    themes = {}
+    errors = []
+
+    try:
+        filenames = os.listdir(directory)
+    except OSError as exc:
+        errors.append(f"无法读取主题目录 {directory}：{exc}")
+        filenames = []
+
+    # 默认主题优先显示，其余主题按文件名排序，保证新增主题的展示顺序可预期。
+    filenames = sorted(
+        (name for name in filenames if name.lower().endswith(".json")),
+        key=lambda name: (os.path.splitext(name)[0] != DEFAULT_THEME, name),
+    )
+
+    for filename in filenames:
+        theme_id = os.path.splitext(filename)[0]
+        path = os.path.join(directory, filename)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            themes[theme_id] = _validate_theme_data(data)
+        except Exception as exc:
+            errors.append(f"{filename}：{exc}")
+
+    if not themes:
+        detail = "；".join(errors) if errors else "目录中不存在 .json 主题文件"
+        raise RuntimeError(f"未找到任何有效主题文件（{directory}）：{detail}")
+
+    return themes, errors
+
+
+def _resolve_theme_id(theme_id=None):
+    """返回可用主题 ID：优先请求值，其次默认主题，最后取第一个可用主题。"""
+    if theme_id in THEMES:
+        return theme_id
+    if DEFAULT_THEME in THEMES:
+        return DEFAULT_THEME
+    if not THEMES:
+        raise RuntimeError("没有可用主题")
+    return next(iter(THEMES))
+
+
+THEMES, THEME_LOAD_ERRORS = load_themes()
+for _error in THEME_LOAD_ERRORS:
+    logger.warning("已跳过无效主题文件：%s", _error)
 
 # 模块级当前主题 ID，供 get_log_colors / apply_theme_to_log 在未传参时回退使用
-_current_theme_id = DEFAULT_THEME
+_current_theme_id = _resolve_theme_id(DEFAULT_THEME)
 
 
 # ============================================================
@@ -176,14 +238,14 @@ def get_theme_id_by_name(display_name):
     for tid, data in THEMES.items():
         if data["display_name"] == display_name:
             return tid
-    return DEFAULT_THEME
+    return _resolve_theme_id(DEFAULT_THEME)
 
 
 def get_theme_name(theme_id):
     """通过主题 ID 获取显示名称"""
     if theme_id in THEMES:
         return THEMES[theme_id]["display_name"]
-    return THEMES[DEFAULT_THEME]["display_name"]
+    return THEMES[_resolve_theme_id(DEFAULT_THEME)]["display_name"]
 
 
 # ============================================================
@@ -615,8 +677,7 @@ def apply_theme(root, theme_id=None):
     """应用主题到指定根窗口，返回实际应用的 theme_id"""
     global _current_theme_id
 
-    if theme_id is None or theme_id not in THEMES:
-        theme_id = DEFAULT_THEME
+    theme_id = _resolve_theme_id(theme_id)
 
     _current_theme_id = theme_id
 
@@ -674,8 +735,7 @@ def apply_theme_to_window(window, theme_id=None):
     对话框不会自动继承，表现为标题栏、原生绘制的按钮（如“关闭”）仍是浅色。
     本函数对指定窗口补做同样的处理，需在该窗口的控件创建完成之后调用。
     """
-    if theme_id is None or theme_id not in THEMES:
-        theme_id = _current_theme_id if _current_theme_id in THEMES else DEFAULT_THEME
+    theme_id = _resolve_theme_id(theme_id if theme_id is not None else _current_theme_id)
 
     theme_data = THEMES[theme_id]
     colors = theme_data["colors"]
@@ -735,16 +795,14 @@ def _refresh_combobox_popdowns(parent, is_dark, colors):
 
 def apply_theme_to_log(log_text_widget, theme_id=None):
     """对日志 Text 控件应用主题颜色"""
-    if theme_id is None or theme_id not in THEMES:
-        theme_id = _current_theme_id
+    theme_id = _resolve_theme_id(theme_id if theme_id is not None else _current_theme_id)
     colors = THEMES[theme_id]["colors"]
     log_text_widget.config(bg=colors["log_bg"], fg=colors["log_fg"])
 
 
 def apply_theme_to_log_scrollbar(scrollbar_widget, theme_id=None):
     """对日志区滚动条应用主题颜色（经典 tk.Scrollbar，深色模式下稳定可见）"""
-    if theme_id is None or theme_id not in THEMES:
-        theme_id = _current_theme_id
+    theme_id = _resolve_theme_id(theme_id if theme_id is not None else _current_theme_id)
     colors = THEMES[theme_id]["colors"]
     scrollbar_widget.config(
         bg=colors["scrollbar_thumb"],
@@ -760,14 +818,13 @@ def apply_theme_to_log_scrollbar(scrollbar_widget, theme_id=None):
 
 def get_current_colors():
     """获取当前主题的颜色字典"""
-    theme_id = _current_theme_id if _current_theme_id in THEMES else DEFAULT_THEME
+    theme_id = _resolve_theme_id(_current_theme_id)
     return THEMES[theme_id]["colors"]
 
 
 def get_log_colors(theme_id=None):
     """获取日志区域的前景色和背景色"""
-    if theme_id is None or theme_id not in THEMES:
-        theme_id = _current_theme_id
+    theme_id = _resolve_theme_id(theme_id if theme_id is not None else _current_theme_id)
     colors = THEMES[theme_id]["colors"]
     return colors["log_bg"], colors["log_fg"]
 

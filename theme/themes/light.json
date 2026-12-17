@@ -1,0 +1,32 @@
+{
+  "display_name": "浅色",
+  "theme_type": "light",
+  "colors": {
+    "window_bg": "#F0F0F0",
+    "frame_bg": "#F0F0F0",
+    "label_fg": "#000000",
+    "button_bg": "#E8E8E8",
+    "button_fg": "#000000",
+    "button_active_bg": "#D0D0D0",
+    "button_pressed_bg": "#C0C0C0",
+    "button_border": "#ADADAD",
+    "entry_bg": "#FFFFFF",
+    "entry_fg": "#000000",
+    "entry_border": "#8A8A8A",
+    "combobox_bg": "#FFFFFF",
+    "combobox_fg": "#000000",
+    "combobox_border": "#8A8A8A",
+    "highlight": "#0078D4",
+    "highlight_fg": "#FFFFFF",
+    "separator": "#D0D0D0",
+    "notebook_tab_bg": "#EBEBEB",
+    "notebook_tab_selected_bg": "#FFFFFF",
+    "notebook_tab_fg": "#000000",
+    "notebook_border": "#D0D0D0",
+    "scrollbar_thumb": "#C0C0C0",
+    "scrollbar_bg": "#F0F0F0",
+    "log_bg": "#FFFFFF",
+    "log_fg": "#000000",
+    "link_fg": "#0000FF"
+  }
+}
